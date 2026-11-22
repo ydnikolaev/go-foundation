@@ -665,6 +665,7 @@ def run_all(targets: dict[str, Target], todo: dict[str, str], tier: str, run: st
         env = target_env(targets[name], name, tier)
         if tier == "light":
             env["DOCKER_HOST"] = units().FENCE  # check never starts docker: a target that calls it is red
+            env["KIT_TIER"] = "light"  # FB-1346: a set's own `KIT_TIER ?= full` (asked by name) yields to a light ask
         running[name] = threading.Thread(target=work, args=(name, env, log, token, CLOCK()), daemon=True)
         running[name].start()
 
@@ -685,7 +686,7 @@ def run_all(targets: dict[str, Target], todo: dict[str, str], tier: str, run: st
         if text:
             sys.stdout.write(text if text.endswith("\n") else text + "\n")
         say(f"{TAG} ran {name} {'killed' if code is None else code} {wall_s:g}")
-        if code and tier == "light" and units().FENCE_MARK in text:
+        if code and tier == "light" and units().FENCE_MARK in text and name not in sets:  # a set tiers its units itself: no list word moves one
             say(f"next: devkit update --apply --data docker_targets=<the current list>,{name}"
                 " (never edit the answers file by hand: copier then renders nothing)", err=True)
         if code is None:
