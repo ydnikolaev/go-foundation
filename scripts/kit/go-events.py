@@ -7,7 +7,9 @@
         [--results FILE --tier light|full] [--expect NAME,...] [--seen FILE]
 
 Prints on stdout as the events arrive (each print flushed): a package-level output line starting `ok`, `FAIL`, `?` or
-`coverage:` (whole); every build-output; a test's buffered output when it fails. A passing test's `=== RUN`, `--- PASS`
+`coverage:` (whole); every build-output; a test's buffered output when it fails. A package that fails with no failing test
+(an init panic, a TestMain exit, a timeout) prints the output lines it wrote itself, the panic and its stack, before its `FAIL`
+line (FB-1315), cut at 60 lines with a line that says how many. A passing test's `=== RUN`, `--- PASS`
 and log lines, and a bare `PASS`, print nothing. A line that is not JSON is printed as-is; a JSON event of a shape it does
 not know is skipped. At EOF: `go-test: <n> skipped, <k> ledgered`.
 
@@ -42,6 +44,7 @@ PACKAGE_PREFIXES = ("ok", "FAIL", "?", "coverage:")
 MAX_DAYS_AHEAD = 14  # check-select's RAISE_DAYS
 DATE_RE = re.compile(r"^\d{4}-\d\d-\d\d$")
 SKIP_LEDGER = "config/go-skip.ledger"
+PACKAGE_OUTPUT_CAP = 60  # lines of a package's own output printed when it fails with no failing test
 
 Key = Tuple[str, str]
 
@@ -79,6 +82,9 @@ class Judge:
         self.counts: Dict[Key, List[int]] = {}  # (pkg, test) -> [pass, fail]
         self.tested: Set[str] = set()  # raw packages with a test event
         self.pkg_failed: Set[str] = set()  # raw packages with a package-level fail
+        self.test_failed: Set[str] = set()  # raw packages with a failing test
+        self.own_output: Dict[str, List[str]] = {}  # raw package -> its own output lines (no Test field) not printed as they came
+        self.own_cut: Dict[str, int] = {}  # raw package -> lines of own_output past the cap
         self.build_output: Set[str] = set()
         self.build_failed: List[str] = []
         self.family: Dict[str, Set[str]] = {}  # pkg -> test names seen (flaky: parent detection)
@@ -153,6 +159,7 @@ class Judge:
                 self.emit(f"go-test: pass {test} ({key[0]})")
         elif action == "fail":
             self.counts.setdefault(key, [0, 0])[1] += 1
+            self.test_failed.add(package)
             self.unit(key[0])["tests"] += 1
             for text in self.buffers.pop(key, []):
                 self.emit(text)
@@ -171,18 +178,41 @@ class Judge:
         row = self.unit(self.pkg_key(package))
         if action == "output":
             if output.startswith(PACKAGE_PREFIXES):
+                if output.startswith("FAIL"):
+                    self.flush_own_output(package)  # the panic reads before the line that says the package failed
                 self.emit(output)
+            elif output.strip():
+                lines = self.own_output.setdefault(package, [])
+                if len(lines) < PACKAGE_OUTPUT_CAP:
+                    lines.append(output)
+                else:
+                    self.own_cut[package] = self.own_cut.get(package, 0) + 1
             if output.startswith("ok") and "(cached)" in output:
                 row["cached"] = True
         elif action in ("pass", "skip", "fail"):
+            if action != "fail":
+                self.own_output.pop(package, None)
+                self.own_cut.pop(package, None)
             elapsed = event.get("Elapsed")
             row["wall_s"] = float(elapsed) if isinstance(elapsed, (int, float)) else 0.0
             if action == "fail":
                 row["exit"] = 1
         if action == "fail":
+            self.flush_own_output(package)
             self.pkg_failed.add(package)
             if event.get("FailedBuild"):
                 self.build_failed.append(package)
+
+    def flush_own_output(self, package: str) -> None:
+        """A package that failed with no failing test (FB-1315): print what it wrote itself, once; a failing test already printed its own."""
+        lines = self.own_output.pop(package, [])
+        cut = self.own_cut.pop(package, 0)
+        if package in self.test_failed or not lines:
+            return
+        for text in lines:
+            self.emit(text)
+        if cut:
+            self.emit(f"go-test: {self.pkg_key(package)}: output cut, {cut} more lines")
 
     def unbuilt(self) -> List[str]:
         """Packages that did not build: a build-fail, a fail with a FailedBuild, or a fail with no test events but a build-output."""
