@@ -245,7 +245,7 @@ else
   for word in ${KIT_GO_TEST_FLAGS:-} ${GOFLAGS:-}; do
     case "$word" in
       -count|-count=*|--count|--count=*)
-        echo "go-test: -count disables the test cache (R-271): make kit-go-test-flaky COUNT=<n>" >&2
+        echo "go-test: -count disables the test cache: make kit-go-test-flaky COUNT=<n> (#content-cache, standards/testing.md)" >&2
         exit 1 ;;
     esac
   done

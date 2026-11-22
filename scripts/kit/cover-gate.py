@@ -338,7 +338,8 @@ def cmd_check(stack: str, whole: bool) -> int:
             elif figure < floor:
                 refused.append(f"coverage: {unit}: {fmt(figure)} ({covered} of {total} statements) is below the floor {fmt(floor)}. "
                                f"With no code change, look for a timing branch, a test skipped on a missing env or flag, "
-                               f"or a build tag or OS file that differs here (#injected-time)")
+                               f"or a build tag or OS file that differs here; a timing branch is the #injected-time rule "
+                               f"(#ships-tests, standards/testing.md)")
             elif figure > floor:
                 rise += 1
             continue

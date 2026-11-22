@@ -227,7 +227,7 @@ if [ "$count" -eq 0 ]; then
   echo "kit-leak: ok"
   exit 0
 fi
-echo "kit-leak: $count survivor(s) of make ${goals:-check}:"
+echo "kit-leak: $count survivor(s) of make ${goals:-check} (#isolated, standards/testing.md)"
 sed 's/^/  /' "$survivors"
 echo "kit-leak: the target that started each one must stop it (trap, --rm, a stop step); this gate kills nothing"
 exit 1

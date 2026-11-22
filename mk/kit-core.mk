@@ -6,8 +6,10 @@
 # found in the recipe.
 CHECK_EXTRA += kit-check
 CHECK_EXTRA += kit-harness
+CHECK_EXTRA += kit-commands
+CHECK_EXTRA += kit-workflows
 
-.PHONY: kit-check kit-harness
+.PHONY: kit-check kit-harness kit-commands kit-workflows
 
 kit-check: ## devkit-managed files carry no conflict markers; live workaround markers are listed
 	@bad=$$(grep -lE '^(<<<<<<<|>>>>>>>)( |$$)' $(wildcard mk/kit-*.mk) $(wildcard .claude/rules/kit-*.md) $$(find scripts/kit .devkit -type f 2>/dev/null) /dev/null 2>/dev/null); \
@@ -28,6 +30,24 @@ KIT_HARNESS_NEED_DEVKIT = set -- $(KIT_DEVKIT); command -v "$$1" >/dev/null 2>&1
 kit-harness: ## project instructions agree with the platform's and the repo (harness.* rows; warn rows exit 0)
 	@$(KIT_HARNESS_NEED_DEVKIT); \
 	$(KIT_DEVKIT) doctor --row harness.conflict --row harness.names --row harness.refs --row harness.restate --row harness.budget --row harness.gates --row harness.a2a
+
+# The command check: every devkit command the project's own `.claude/workflows`, `.claude/skills` and `.claude/agents` name exists
+# in the CLI's parser (`devkit guard verbs`; a repo with none of these folders passes with `0 commands`). A missing devkit is
+# an error, never a silent skip.
+KIT_COMMANDS_NEED_DEVKIT = set -- $(KIT_DEVKIT); command -v "$$1" >/dev/null 2>&1 || { echo "commands: devkit not found (KIT_DEVKIT=$(KIT_DEVKIT)) · next: install devkit, or set KIT_DEVKIT" >&2; exit 1; }
+
+kit-commands: ## devkit commands named in the project's workflows, skills and agents exist in the CLI (`devkit guard verbs`)
+	@$(KIT_COMMANDS_NEED_DEVKIT); \
+	$(KIT_DEVKIT) guard verbs
+
+# The workflow check (FLOWKIT, REQ-15): every `.claude/workflows/<name>.js` has its `<name>.test.json` beside it and passes it against
+# fake agents under node, no model tokens (`devkit workflow test`; a repo with no workflows passes with `0 workflows`, node not needed).
+# A missing devkit is an error, never a silent skip.
+KIT_WORKFLOWS_NEED_DEVKIT = set -- $(KIT_DEVKIT); command -v "$$1" >/dev/null 2>&1 || { echo "workflows: devkit not found (KIT_DEVKIT=$(KIT_DEVKIT)) · next: install devkit, or set KIT_DEVKIT" >&2; exit 1; }
+
+kit-workflows: ## the project's workflow scripts keep the convention and pass their scenarios against fake agents (`devkit workflow test`)
+	@$(KIT_WORKFLOWS_NEED_DEVKIT); \
+	$(KIT_DEVKIT) workflow test
 
 # This project's page of the host overview (`devkit overview`, standards/make.md §7): built first when missing or stale,
 # then opened. OVERVIEW_FLAGS passes more flags (`--no-open` prints the page path only).

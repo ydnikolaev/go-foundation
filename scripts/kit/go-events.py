@@ -201,7 +201,7 @@ class Judge:
             if (package, test) in known:
                 ledgered += 1
             elif self.args.ledger and not self.args.short:
-                print(f"go-test: skip not in {SKIP_LEDGER}: {package}\t{test}\t{reason}", file=sys.stderr)
+                print(f"go-test: skip not in {SKIP_LEDGER}: {package}\t{test}\t{reason} (#skip-ledger, standards/testing.md)", file=sys.stderr)
                 self.skip_red.add(package)
                 red = 1
         self.emit(f"go-test: {len(self.skips)} skipped, {ledgered} ledgered")

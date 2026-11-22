@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # managed by devkit — do not edit; fix upstream in ~/Developer/projects/devkit
 # Purpose: the go pack's code-shape gate (FB-878, FB-879): an entry package (`package main`, or a dir under cmd/) holds the wiring, not
-#          the features, and no package outgrows its budget. standards/code-shape.md rules 1 and 5.
+#          the features, and no package outgrows its budget. standards/code-shape.md, rules #composition-root and #size-budget.
 # Usage:   scripts/kit/go-shape.sh     (whole tree: tracked and untracked-not-ignored *.go; vendor/, testdata/ and _test.go skipped)
 # Count:   code lines per package (a directory). A line counts when any character on it sits outside a comment: blank lines, `//` lines and
 #          lines wholly inside a /* */ block do not; code with a trailing comment does. `//` or `/*` inside "..." or a `raw string` is text.
@@ -10,7 +10,7 @@
 #          (it replaces the default bound for it); a line above the package's size is a finding too (`lower it to <n>`), so the number only falls.
 # Opt-in:  the gate fails (exit 1) only when config/go-shape.ceiling exists (even empty) or a KIT_GO_* bound is set. Until then it prints the
 #          findings and an `advisory` line and exits 0, so the first update of a repo with a large package leaves `make check` green.
-# Output:  one `kit-go-shape: <pkg> <n> lines > <bound> (standards/code-shape.md rule 1|5)` line per finding (stderr when it fails, stdout
+# Output:  one `kit-go-shape: <pkg> <n> lines > <bound> (#composition-root|#size-budget, standards/code-shape.md)` line per finding (stderr when it fails, stdout
 #          in advisory mode), then one summary line. Exit 0 clean or advisory, 1 a finding, 2 a bad bound. No Go toolchain needed.
 set -uo pipefail
 set -f
@@ -129,12 +129,12 @@ out="$(
       for (j = 1; j <= np; j++) {
         p = order[j]; n = size[p]; e = main[p] || isentry(p)
         if (p in ceil) {
-          if (n > ceil[p]) finding("kit-go-shape: " p " " n " lines > " ceil[p] " (standards/code-shape.md rule " (e ? 1 : 5) ")")
-          else if (ceil[p] > n) finding("kit-go-shape: " p " ceiling " ceil[p] " > size " n ": lower it to " n)
-        } else if (e && n > entry + 0) finding("kit-go-shape: " p " " n " lines > " entry " (standards/code-shape.md rule 1)")
-        else if (n > pkgb + 0) finding("kit-go-shape: " p " " n " lines > " pkgb " (standards/code-shape.md rule 5)")
+          if (n > ceil[p]) finding("kit-go-shape: " p " " n " lines > " ceil[p] " (#" (e ? "composition-root" : "size-budget") ", standards/code-shape.md)")
+          else if (ceil[p] > n) finding("kit-go-shape: " p " ceiling " ceil[p] " > size " n ": lower it to " n " (#size-budget, standards/code-shape.md)")
+        } else if (e && n > entry + 0) finding("kit-go-shape: " p " " n " lines > " entry " (#composition-root, standards/code-shape.md)")
+        else if (n > pkgb + 0) finding("kit-go-shape: " p " " n " lines > " pkgb " (#size-budget, standards/code-shape.md)")
       }
-      for (p in ceil) if (!(p in size) && ceil[p] > 0) finding("kit-go-shape: " p " ceiling " ceil[p] " > size 0: lower it to 0")
+      for (p in ceil) if (!(p in size) && ceil[p] > 0) finding("kit-go-shape: " p " ceiling " ceil[p] " > size 0: lower it to 0 (#size-budget, standards/code-shape.md)")
       print "#pkgs " np
     }
   '

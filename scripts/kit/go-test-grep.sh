@@ -34,7 +34,7 @@ hit() {
   if [ "$mode" = ceiling ]; then
     rows+="$1$tab$2$tab$1:$3"$'\n'
   else
-    printf 'go-test-grep: %s:%s  [%s]\n' "$1" "$3" "$4" >&2
+    printf 'go-test-grep: %s:%s  [%s]%s\n' "$1" "$3" "$4" "${5:+ $5}" >&2
   fi
   hits=$((hits + 1))
 }
@@ -53,7 +53,7 @@ while IFS= read -r -d '' f; do
       out="$(grep -nE 'time\.Sleep\(' -- "$f" 2>/dev/null || true)"
       if [ -n "$out" ]; then
         while IFS= read -r line; do
-          hit "$f" sleep "$line" "time.Sleep in a test: wait on a signal or poll with a deadline"
+          hit "$f" sleep "$line" "time.Sleep in a test: wait on a signal or poll with a deadline" "(#injected-time, standards/testing.md)"
         done <<<"$out"
       fi ;;
   esac
@@ -74,7 +74,7 @@ while IFS= read -r -d '' f; do
   out="$(grep -nIE 'go test.*-count([=[:space:]]|$)|-count([=[:space:]]|$).*go test' -- "$f" 2>/dev/null || true)"
   if [ -n "$out" ]; then
     while IFS= read -r line; do
-      hit "$f" count "$line" "-count in a go test line disables the test cache: use make kit-go-test-flaky COUNT=<n>"
+      hit "$f" count "$line" "-count in a go test line disables the test cache: use make kit-go-test-flaky COUNT=<n>" "(#content-cache, standards/testing.md)"
       counthits=$((counthits + 1))
     done <<<"$out"
   fi
