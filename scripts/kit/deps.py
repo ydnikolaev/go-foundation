@@ -1,0 +1,475 @@
+#!/usr/bin/env python3
+# managed by devkit — do not edit; fix upstream in ~/Developer/projects/devkit
+"""deps: Node dependencies keyed by lockfile content, reused, linked from a key-named shared tree, or installed once per key.
+
+    deps.py ensure <dir>... | --tracked   settle each install dir: reused, linked or installed (one `deps:<dir>` row each)
+    deps.py key <dir>                     the 16-hex key of the dir (lockfile, package.json, node -v, platform)
+    deps.py local <dir>                   0 when a shared node_modules keeps every read inside the checkout, else 1
+    deps.py writers <dir>                 0 when nothing a gate runs writes inside node_modules, else 1
+    deps.py sweep                         remove the key trees no worktree links
+
+An install dir is a dir with a `package-lock.json` (else a `pnpm-lock.yaml`). Its key is sha256 over the lockfile bytes, the
+`package.json` bytes, `node -v` and `sys.platform` + machine. A real `node_modules` whose `.kit-deps-key` equals the key is `reused`.
+In a linked worktree, when `local` and `writers` hold, the dir's `node_modules` becomes a symlink to `<git common dir>/kit/deps/<key>/
+node_modules`, a tree built once, in place, under the key's flock, stamped last, and never written after: `linked` (the first lane at a
+key `installed` it, `where: key`). Else the lockfile's install runs in the dir's own tree (`where: tree`, in a linked worktree with
+`why`): npm ci --prefer-offline --no-audit --no-fund (pnpm install --frozen-lockfile --prefer-offline). No install ever runs with a
+symlinked `node_modules` in place. Both static tests read text only (no node needed): `local` (workspaces, file:/link:/workspace: specs,
+the lockfile's local entries, lifecycle scripts, .npmrc) and `writers` (a vite, vitest or astro package with no `cacheDir` outside
+node_modules, a `tsBuildInfoFile` under node_modules). Rows go to <git common dir>/kit/runs.jsonl under its flock; stderr says
+`kit deps: <dir> <outcome> <key>`. Stdlib only, python3 >= 3.9, POSIX."""
+from __future__ import annotations
+
+import datetime
+import fcntl
+import fnmatch
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import time
+
+TAG = "kit deps:"
+STAMP = ".kit-deps-key"
+LOCKS = {"package-lock.json": ("npm", ("ci", "--prefer-offline", "--no-audit", "--no-fund")),
+         "pnpm-lock.yaml": ("pnpm", ("install", "--frozen-lockfile", "--prefer-offline"))}
+DEPS = ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies")
+LOCAL_SPECS = ("file:", "link:", "workspace:", "portal:", "./", "../", "/", "~/")
+SCRIPTS = ("preinstall", "install", "postinstall", "prepare")
+BUILDERS = ("vite", "vitest", "astro")
+CONFIGS = ("vite.config.*", "vitest.config.*", "vitest.workspace.*", "astro.config.*")
+WRITER_DIRS = (".vite", ".vite-temp", ".vitest-cache", ".astro", ".cache", ".tmp", ".vite-check-*")
+INSTALL_TIMEOUT = 900
+LOCAL_MARKER_DAYS = 14
+KEY_RE = re.compile(r"[0-9a-f]{16}\Z")
+
+
+class Fail(Exception):
+    pass
+
+
+def git(*args: str, cwd: str | None = None) -> str:
+    proc = subprocess.run(["git", *args], cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    if proc.returncode != 0:
+        raise Fail(f"{TAG} git {' '.join(args)} failed here")
+    return proc.stdout.strip()
+
+
+class Repo:
+    """The checkout of the working directory: its top, its git common dir (every worktree's), and whether it is a linked worktree."""
+
+    def __init__(self) -> None:
+        self.top = os.path.realpath(git("rev-parse", "--show-toplevel"))
+        self.common = os.path.realpath(os.path.join(self.top, git("rev-parse", "--git-common-dir", cwd=self.top)))
+        self.linked = os.path.realpath(git("rev-parse", "--absolute-git-dir", cwd=self.top)) != self.common
+        self.root = os.path.join(self.common, "kit", "deps")  # the key trees, their locks and markers
+
+    def tree(self, key: str) -> str:
+        return os.path.join(self.root, key)
+
+    def nm(self, key: str) -> str:
+        return os.path.join(self.root, key, "node_modules")
+
+
+def lockfile(folder: str) -> str | None:
+    """The lockfile name that makes `folder` an install dir (package-lock.json first), else None."""
+    return next((name for name in LOCKS if os.path.isfile(os.path.join(folder, name))), None)
+
+
+def read(path: str) -> bytes:
+    try:
+        with open(path, "rb") as handle:
+            return handle.read()
+    except OSError:
+        return b""
+
+
+def node_version() -> str:
+    try:
+        return subprocess.run(["node", "-v"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout.strip()
+    except OSError:
+        return ""
+
+
+def key(folder: str) -> str:
+    """The content key of an install dir: sha256 over the lockfile, package.json, `node -v` and the platform, hex 16."""
+    digest = hashlib.sha256()
+    name = lockfile(folder)
+    for blob in (read(os.path.join(folder, name)) if name else b"", read(os.path.join(folder, "package.json")),
+                 node_version().encode(), f"{sys.platform} {platform.machine()}".encode()):
+        digest.update(hashlib.sha256(blob).digest())
+    return digest.hexdigest()[:16]
+
+
+def package(path: str):
+    try:
+        data = json.loads(read(path).decode("utf-8") or "{}")
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def ancestors(folder: str, top: str) -> list[str]:
+    """`folder` and each dir above it up to `top` (real paths)."""
+    out, here = [], os.path.realpath(folder)
+    while True:
+        out.append(here)
+        if here == top or os.path.dirname(here) == here or not here.startswith(top):
+            return out
+        here = os.path.dirname(here)
+
+
+def local(folder: str, top: str | None = None) -> list[tuple[str, str]]:
+    """(file, reason) of everything that makes a shared node_modules read outside this checkout: `workspace`, `local-dep`,
+    `install-script`, `npmrc`. Read as text; empty when the dir is shareable."""
+    top = top or Repo().top
+    found = []
+    for here in ancestors(folder, top):
+        data = package(os.path.join(here, "package.json"))
+        if data is not None and data.get("workspaces"):
+            found.append((os.path.join(here, "package.json"), "workspace"))
+        if os.path.isfile(os.path.join(here, "pnpm-workspace.yaml")):
+            found.append((os.path.join(here, "pnpm-workspace.yaml"), "workspace"))
+    path = os.path.join(folder, "package.json")
+    data = package(path)
+    if data is None:
+        found.append((path, "local-dep"))
+    else:
+        for field in DEPS:
+            specs = data.get(field)
+            if isinstance(specs, dict) and any(isinstance(v, str) and v.startswith(LOCAL_SPECS) for v in specs.values()):
+                found.append((path, "local-dep"))
+                break
+        scripts = data.get("scripts")
+        if isinstance(scripts, dict) and any(name in scripts for name in SCRIPTS):
+            found.append((path, "install-script"))
+    name = lockfile(folder)
+    if name:
+        text = read(os.path.join(folder, name)).decode("utf-8", "replace")
+        pattern = (r'"link"\s*:\s*true|"(?:resolved|version)"\s*:\s*"(?:file|link):' if name == "package-lock.json"
+                   else r"""(?:^|[\s'"@(])(?:link|file):""")
+        if re.search(pattern, text, re.M):
+            found.append((os.path.join(folder, name), "local-dep"))
+    if os.path.exists(os.path.join(folder, ".npmrc")):
+        found.append((os.path.join(folder, ".npmrc"), "npmrc"))
+    return found
+
+
+def packages_under(folder: str) -> list[str]:
+    """Every dir under `folder` (itself included) with a package.json or a tsconfig, skipping node_modules, dot dirs and dirs with
+    an install of their own."""
+    out = []
+    for here, dirs, files in os.walk(folder):
+        dirs[:] = sorted(d for d in dirs if d != "node_modules" and not d.startswith(".")
+                         and lockfile(os.path.join(here, d)) is None)
+        out.append(here)
+    return out
+
+
+def writers(folder: str) -> list[tuple[str, str]]:
+    """(file, reason) of everything a gate may write inside node_modules: a vite, vitest or astro package whose config sets no
+    `cacheDir` (or one under node_modules), a `tsBuildInfoFile` under node_modules. Read as text; empty when safe."""
+    found = []
+    for here in packages_under(folder):
+        names = sorted(os.listdir(here))
+        data = package(os.path.join(here, "package.json")) if "package.json" in names else None
+        if isinstance(data, dict) and any(isinstance(data.get(f), dict) and set(BUILDERS) & set(data[f]) for f in DEPS):
+            configs = [n for n in names if any(fnmatch.fnmatch(n, pat) for pat in CONFIGS)]
+            if not configs:
+                found.append((os.path.join(here, "package.json"), "no-config"))
+            for name in configs:
+                text = read(os.path.join(here, name)).decode("utf-8", "replace")
+                got = re.search(r"""cacheDir\s*:\s*(['"`])([^'"`]*)\1""", text)
+                if got and "node_modules" in got.group(2):
+                    found.append((os.path.join(here, name), "cachedir-in-node_modules"))
+                elif not got and not name.startswith("vitest.workspace."):
+                    found.append((os.path.join(here, name), "no-cachedir"))
+            if configs and all(n.startswith("vitest.workspace.") for n in configs):
+                found.append((os.path.join(here, configs[0]), "no-cachedir"))
+        for name in names:
+            if name.startswith("tsconfig") and name.endswith(".json"):
+                text = read(os.path.join(here, name)).decode("utf-8", "replace")
+                got = re.search(r'"tsBuildInfoFile"\s*:\s*"([^"]*)"', text)
+                if got and "node_modules" in got.group(1):
+                    found.append((os.path.join(here, name), "tsbuildinfo-in-node_modules"))
+    return found
+
+
+def written(modules: str) -> list[str]:
+    """The writer dirs (`.vite`, `.cache`, `.tmp`, ...) present directly under a node_modules."""
+    try:
+        names = os.listdir(modules)
+    except OSError:
+        return []
+    return sorted(n for n in names if any(fnmatch.fnmatch(n, pat) for pat in WRITER_DIRS))
+
+
+def stamp_of(modules: str) -> str:
+    return read(os.path.join(modules, STAMP)).decode("utf-8", "replace").strip()
+
+
+def outward(modules: str) -> str | None:
+    """The first entry of `modules`, of each `@scope/` dir and of pnpm's `.pnpm/*/node_modules/` that is a symlink resolving outside
+    `modules` (by `os.path.realpath`), else None: a local entry the static test missed."""
+    inside = os.path.realpath(modules)
+    dirs = [modules]
+    try:
+        entries = sorted(os.listdir(modules))
+    except OSError:
+        return None
+    dirs += [os.path.join(modules, e) for e in entries if e.startswith("@") and os.path.isdir(os.path.join(modules, e))
+             and not os.path.islink(os.path.join(modules, e))]
+    pnpm = os.path.join(modules, ".pnpm")
+    if os.path.isdir(pnpm) and not os.path.islink(pnpm):
+        dirs += [os.path.join(pnpm, e, "node_modules") for e in sorted(os.listdir(pnpm))]
+    for folder in dirs:
+        try:
+            names = sorted(os.listdir(folder))
+        except OSError:
+            continue
+        for name in names:
+            path = os.path.join(folder, name)
+            if stat.S_ISLNK(os.lstat(path).st_mode) and not (os.path.realpath(path) + os.sep).startswith(inside + os.sep):
+                return os.path.relpath(path, os.path.dirname(modules))
+    return None
+
+
+def install(label: str, cwd: str, name: str, tag: str) -> None:
+    """Run the lockfile's install in `cwd`, its stdout on our stderr; a missing program, a timeout or a non-zero exit is a Fail whose
+    text ends in `next:`. `label` is the install dir the messages name."""
+    program, args = LOCKS[name][0], LOCKS[name][1]
+    command = " ".join([program, *args])
+    if shutil.which(program) is None:
+        raise Fail(f"{tag} {program} is not on PATH, and {label} has no install · next: install it, then {command} there")
+    print(f"{tag} {command} in {label} (no install there)", file=sys.stderr, flush=True)
+    try:
+        code = subprocess.run([program, *args], cwd=cwd, stdout=sys.stderr, timeout=INSTALL_TIMEOUT).returncode
+    except subprocess.TimeoutExpired:
+        raise Fail(f"{tag} {command} in {label} timed out after {INSTALL_TIMEOUT} s · next: run it there and read its output") from None
+    if code != 0:
+        raise Fail(f"{tag} {command} in {label} exited {code} · next: run it there and read its output")
+
+
+def remove_tree(path: str) -> None:
+    """Remove a key tree we own: a link is unlinked, never followed."""
+    if os.path.islink(path):
+        os.unlink(path)
+    elif os.path.lexists(path):
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def build(repo: Repo, folder: str, label: str, k: str, name: str, tag: str) -> str | None:
+    """Build the key tree of `k` in place under the key's flock (the caller holds it): copy package.json and the lockfile, install with
+    the tree as cwd, scan for an outward link, stamp last. None when stamped; else the entry the scan refused (`<key>.local` is written)."""
+    tree = repo.tree(k)
+    if os.path.lexists(tree):
+        if stamp_of(repo.nm(k)) == k and not os.path.islink(tree):
+            return None
+        remove_tree(tree)  # an unstamped tree: a red or killed build
+    os.makedirs(tree)
+    for item in ("package.json", name):
+        if os.path.isfile(os.path.join(folder, item)):
+            shutil.copyfile(os.path.join(folder, item), os.path.join(tree, item))
+    try:
+        install(label, tree, name, tag)
+    except Fail:
+        remove_tree(tree)
+        raise
+    bad = outward(repo.nm(k))
+    if bad:
+        with open(os.path.join(repo.root, k + ".local"), "w", encoding="utf-8") as marker:
+            marker.write(bad + "\n")
+        remove_tree(tree)
+        return bad
+    os.makedirs(repo.nm(k), exist_ok=True)
+    with open(os.path.join(repo.nm(k), STAMP), "w", encoding="utf-8") as handle:
+        handle.write(k + "\n")
+    return None
+
+
+def refusal(repo: Repo, folder: str, k: str) -> str | None:
+    """The first reason a linked dir may not share a key tree (the `why` of its install), else None."""
+    for _file, reason in local(folder, repo.top):
+        return reason
+    if writers(folder):
+        return "writers"
+    if os.path.exists(os.path.join(repo.root, k + ".local")):
+        return "local-scan"
+    if written(repo.nm(k)):
+        return "written"
+    return None
+
+
+def settle(repo: Repo, folder: str, label: str, k: str, name: str, tag: str) -> dict:
+    """One install dir under the key's flock: reuse, else link, else install in this tree."""
+    modules = os.path.join(folder, "node_modules")
+    try:
+        mode = os.lstat(modules).st_mode
+    except OSError:
+        mode = None
+    if mode is not None and not stat.S_ISLNK(mode):
+        if stamp_of(modules) == k:
+            return {"outcome": "reused"}
+    elif mode is not None:
+        if os.readlink(modules) == repo.nm(k) and stamp_of(repo.nm(k)) == k and refusal(repo, folder, k) is None:
+            return {"outcome": "reused"}
+        os.unlink(modules)  # the link only, never followed
+        mode = None
+    why = None
+    if repo.linked:
+        why = "tree" if mode is not None else refusal(repo, folder, k)
+        if why is None:
+            built = os.path.isdir(repo.nm(k)) and stamp_of(repo.nm(k)) == k
+            bad = None if built else build(repo, folder, label, k, name, tag)
+            if bad is None:
+                os.symlink(repo.nm(k), modules)
+                return {"outcome": "linked"} if built else {"outcome": "installed", "where": "key"}
+            why = "local-scan"
+        if why == "tree":
+            why = None
+    install(label, folder, name, tag)
+    os.makedirs(modules, exist_ok=True)
+    with open(os.path.join(modules, STAMP), "w", encoding="utf-8") as handle:
+        handle.write(k + "\n")
+    return {"outcome": "installed", "where": "tree", **({"why": why} if why else {})}
+
+
+def record(repo: Repo, row: dict) -> None:
+    """Append one row to the store every worktree shares, under the lock the store uses. A failure is one `warn:` line."""
+    folder = os.path.join(repo.common, "kit")
+    try:
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, "runs.jsonl.lock"), "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with open(os.path.join(folder, "runs.jsonl"), "a", encoding="utf-8") as out:
+                out.write(json.dumps(row, separators=(",", ":")) + "\n")
+    except OSError as exc:
+        print(f"warn: run row not written: {exc}", file=sys.stderr)
+
+
+def ensure(folder: str, tag: str = TAG, repo: Repo | None = None) -> dict | None:
+    """Settle the install dir `folder` (relative to the checkout's top or absolute): `reused`, `linked` or `installed`. One row and one
+    stderr line per call. None when the dir has no lockfile of ours (nothing to do). A refused install is a Fail."""
+    repo = repo or Repo()
+    folder = os.path.relpath(os.path.realpath(folder), repo.top) if os.path.isabs(folder) else os.path.normpath(folder)
+    label = folder
+    name = lockfile(folder)
+    if name is None:
+        return None
+    started, k = time.monotonic(), key(folder)
+    os.makedirs(repo.root, exist_ok=True)
+    with open(os.path.join(repo.root, k + ".lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        got = settle(repo, folder, label, k, name, tag)
+    row = {"run": f"{datetime.datetime.now(datetime.timezone.utc):%Y%m%dT%H%M%SZ}-{os.getpid()}",
+           "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"), "target": f"deps:{label}",
+           "outcome": got["outcome"], "key": k, "wall_s": round(time.monotonic() - started, 3), **{n: got[n] for n in ("where", "why") if n in got}}
+    record(repo, row)
+    print(" ".join([TAG, label, got["outcome"], k, *[got[n] for n in ("where", "why") if n in got]]), file=sys.stderr, flush=True)
+    return {**got, "key": k}
+
+
+def after(folders: list[str]) -> list[str]:
+    """After the units ran: the dirs among `folders` whose linked key tree gained a writer dir, each logged `linked-written`."""
+    out = []
+    for folder in folders:
+        modules = os.path.join(folder or ".", "node_modules")
+        if os.path.islink(modules) and written(modules):
+            out.append(folder or ".")
+            print(f"{TAG} {folder or '.'} linked-written {os.path.basename(os.path.dirname(os.readlink(modules)))} "
+                  f"({', '.join(written(modules))}): the next run installs in its own tree", file=sys.stderr, flush=True)
+    return out
+
+
+def linked_keys(repo: Repo) -> set[str]:
+    """The keys some worktree's install dir links: an `os.readlink` of each `node_modules` beside a lockfile."""
+    keys = set()
+    for line in git("worktree", "list", "--porcelain", cwd=repo.top).splitlines():
+        if not line.startswith("worktree "):
+            continue
+        tree = line[len("worktree "):]
+        if not os.path.isdir(tree):
+            continue
+        listed = subprocess.run(["git", "ls-files", "-co", "--exclude-standard"], cwd=tree, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, text=True).stdout.splitlines()
+        for path in listed:
+            if os.path.basename(path) in LOCKS and "node_modules/" not in "/" + path:
+                try:
+                    target = os.readlink(os.path.join(tree, os.path.dirname(path), "node_modules"))
+                except OSError:
+                    continue
+                if os.path.realpath(os.path.dirname(os.path.dirname(target))) == os.path.realpath(repo.root):
+                    keys.add(os.path.basename(os.path.dirname(target)))
+    return keys
+
+
+def sweep(repo: Repo | None = None) -> list[str]:
+    """Remove each `<key>/` that no worktree links or that has no stamp, and each `<key>.local` older than 14 days; a key whose flock is
+    held is kept. Only 16-hex names are touched; a link is never followed."""
+    repo = repo or Repo()
+    if not os.path.isdir(repo.root):
+        return []
+    linked, gone = linked_keys(repo), []
+    for name in sorted(os.listdir(repo.root)):
+        path = os.path.join(repo.root, name)
+        if name.endswith(".local") and KEY_RE.match(name[:-len(".local")]) and os.path.isfile(path):
+            if time.time() - os.lstat(path).st_mtime > LOCAL_MARKER_DAYS * 86400:
+                os.unlink(path)
+            continue
+        if not KEY_RE.match(name) or not os.path.isdir(path) or os.path.islink(path):
+            continue
+        with open(os.path.join(repo.root, name + ".lock"), "a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                continue  # a builder or a linker holds it: kept
+            if name in linked and stamp_of(repo.nm(name)) == name:
+                continue
+            shutil.rmtree(path, ignore_errors=True)
+            gone.append(name)
+            print(f"{TAG} swept {name}", file=sys.stderr, flush=True)
+    return gone
+
+
+def tracked(repo: Repo) -> list[str]:
+    """The install dirs of this checkout: each dir with a tracked lockfile outside node_modules."""
+    names = git("ls-files", "-z", cwd=repo.top).split("\0")
+    return sorted({os.path.dirname(p) or "." for p in names if os.path.basename(p) in LOCKS and "node_modules/" not in "/" + p})
+
+
+def main(argv: list[str]) -> int:
+    if not argv or argv[0] not in ("ensure", "key", "local", "writers", "sweep"):
+        print(__doc__.split("\n\n")[0], file=sys.stderr)
+        return 2
+    verb, rest = argv[0], argv[1:]
+    try:
+        repo = Repo()
+        os.chdir(repo.top)
+        if verb == "sweep":
+            sweep(repo)
+        elif verb == "ensure":
+            for folder in tracked(repo) if rest == ["--tracked"] else rest:
+                ensure(folder, repo=repo)
+        elif len(rest) != 1:
+            print(f"usage: deps.py {verb} <dir>", file=sys.stderr)
+            return 2
+        elif verb == "key":
+            print(key(rest[0]))
+        else:
+            found = local(rest[0], repo.top) if verb == "local" else writers(rest[0])
+            for path, reason in found:
+                print(f"deps {verb}: {os.path.relpath(path, repo.top) if os.path.isabs(path) else os.path.normpath(path)} {reason}")
+            return 1 if found else 0
+    except Fail as fail:
+        print(fail, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

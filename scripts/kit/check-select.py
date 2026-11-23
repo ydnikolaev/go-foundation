@@ -7,7 +7,7 @@ Map (first match wins): config/check-map, config/check-map.d/*.map, .devkit/chec
 are the whole tree, `@goal <target> <glob>...` a full-tier goal whose inputs are the tracked paths its globs match (the light tier
 leaves it for check-full; a glob that matches none is exit 3), `@units <target> <adapter>` a target scripts/kit/check-units.py tiers unit by unit. A target runs iff
 `green(digest(name, inputs), tier)` has no answer; rows go to <git common dir>/kit/runs.jsonl, every worktree's store. The digest
-is of `digest_parts`: name, devkit tag, tools (uv, python, go, node), map text, the Go test tags (FB-1217) and the values of
+is of `digest_parts`: name, kit tag (the managed kit files' content, not the devkit version), tools (uv, python, go, node), map text, the Go test tags (FB-1217) and the values of
 KIT_GO_TEST_FLAGS and KIT_GO_TEST_RUNNER (FB-1303) with the repo root as `<root>`, and the inputs; a target row carries the
 parts and `miss` names the one that moved. A green row FRESH_S (24 h) old answers nothing; a full ask reuses no `@units` target whose stack's measure is not of this tree (FB-1212). The tier
 is derived (check-units.py: needs, declared, never a price): light leaves the slow targets (needs or declared) for check-full, with
@@ -50,6 +50,7 @@ TAG = "check-select:"
 CAP = 10
 FULL_GOALS = ("check-full", "check-docker")
 REGISTRY_FILES = ("config/modules.ini", "scripts/kit/modules.py")
+KIT_PATH = re.compile(r"scripts/kit/|\.devkit/|mk/kit-[^/]*\.mk\Z")  # the managed files the `tag` part keys by content (REQ-7)
 REFUSE_FULL = "KIT_TIER=full is set by check-full and check-docker only; run one of them as the make goal"
 FRESH_S = 86400  # a green row this old or older answers nothing: each unit runs at least once a day (D-023)
 KEEP_DAYS = 14  # the first append of a day drops rows and logs older than this
@@ -301,8 +302,9 @@ def load_registry(root: Path, explicit: list[Path], listed: list[str]):
 
 class Tree:
     """The work tree read once: `files` {path: index blob, or `git hash-object` when dirty or untracked}, sorted `paths`,
-    `untracked`, `clean` (tracked files match the index), `common` (git common dir), the devkit `tag`, the `maps`, their text, `sets`,
-    `every` and `goals`."""
+    `untracked`, `clean` (tracked files match the index), `common` (git common dir), the kit `tag` (the sorted `path\\0blob` pairs
+    of the files under scripts/kit/, .devkit/ and mk/kit-*.mk, a dirty or untracked one by its content: an update of the kit that
+    changes none of them leaves it equal), the `maps`, their text, `sets`, `every` and `goals`."""
     def __init__(self, root: Path, maps: list[Path]) -> None:
         self.root, self.files = root, {}
         for item in nul_list("ls-files", "-s", "-z"):
@@ -318,8 +320,7 @@ class Tree:
             self.files.update(zip(todo, git_out("hash-object", "--stdin-paths", stdin="\n".join(todo).encode()).split()))
         self.paths = sorted(self.files)
         self.common = Path(c) if (c := git_try("rev-parse", "--path-format=absolute", "--git-common-dir")) else None
-        found = re.search(r"^_commit:\s*(\S+)", read(root / ".copier-answers.devkit.yml"), re.M)
-        self.tag = found.group(1).strip("'\"") if found else ""
+        self.tag = "".join(f"{path}\0{self.files[path]}\n" for path in self.paths if KIT_PATH.match(path))
         self.maps, self.map_text = maps, "".join(read(path) for path in maps)
         self.sets, self.every = units().directives([read(path) for path in maps])  # `@units` targets, `@every` goals
         self.goals = [line for path in maps for line in read_goals(path, root)]  # `@goal` lines: (where, target, globs)
@@ -354,7 +355,8 @@ def sha(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 def digest_parts(name: str, paths) -> dict[str, str]:
-    """The key's parts, each the sha256 of its own text, in PART_ORDER: the `name`, the devkit `tag`, the `tools` (TOOLS' output,
+    """The key's parts, each the sha256 of its own text, in PART_ORDER: the `name`, the kit `tag` (Tree.tag: the content of the
+    managed kit files, never the devkit version; `miss` naming `tag` means a kit file changed), the `tools` (TOOLS' output,
     memoized on Tree.tools), the `map` text, the `env` (the RECIPE_ENV values with the repo root as `<root>`, so a path to a
     checkout keys nothing: two worktrees of one recipe agree) and the `inputs` (sorted path and blob pairs)."""
     t, Tree.tools = tree(), getattr(Tree, "tools", "") or subprocess.run(["sh", "-c", TOOLS], capture_output=True).stdout

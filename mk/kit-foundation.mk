@@ -6,7 +6,7 @@
 # the Go module's kit-go-test; ts: kit-foundation-test, `npm test --workspaces --if-present`).
 # A ts repo (config/foundation.toml says `stack = "ts"`) is an npm workspace: the targets below are a silent no-op in a go
 # repo. The first lockfile is the repo's to make: once the first unit lands, run `npm install` at the root and commit
-# package-lock.json; with no lockfile the ts targets do nothing (an empty repo stays offline), with one they run `npm ci`.
+# package-lock.json; with no lockfile the ts targets do nothing (an empty repo stays offline), with one they run scripts/kit/deps.py `ensure`, which installs when node_modules is not stamped with the lockfile's key.
 KIT_FOUNDATION_TS = grep -qx 'stack = "ts"' config/foundation.toml 2>/dev/null
 KIT_FOUNDATION_NEED_DEVKIT = set -- $(KIT_DEVKIT); command -v "$$1" >/dev/null 2>&1 || { echo "foundation: devkit not found (KIT_DEVKIT=$(KIT_DEVKIT)) · next: install devkit, or set KIT_DEVKIT" >&2; exit 1; }
 
@@ -15,11 +15,11 @@ CHECK_FULL += kit-foundation-lint
 
 .PHONY: kit-foundation-deps kit-foundation-check kit-foundation-catalogue kit-foundation-lint kit-foundation-test
 
-kit-foundation-deps: ## ts: npm ci when package-lock.json is newer than node_modules (no lockfile: nothing; go: nothing)
+kit-foundation-deps: ## ts: node dependencies by lockfile key, reused or installed once (no lockfile: nothing; go: nothing)
 	@$(KIT_FOUNDATION_TS) || exit 0; \
 	[ -f package-lock.json ] || exit 0; \
 	command -v npm >/dev/null 2>&1 || { echo "foundation: npm not found · next: install Node and npm" >&2; exit 1; }; \
-	if [ ! -f node_modules/.package-lock.json ] || [ -n "$$(find package-lock.json -newer node_modules/.package-lock.json)" ]; then npm ci; fi
+	python3 scripts/kit/deps.py ensure .
 
 kit-foundation-test: kit-foundation-deps ## ts: the unit tests, npm test --workspaces --if-present (no lockfile or no unit: nothing)
 	@$(KIT_FOUNDATION_TS) || exit 0; \
