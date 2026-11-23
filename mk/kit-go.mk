@@ -25,7 +25,10 @@ KIT_GOTMP_KEY := $(subst /,_-,$(subst _,__,$(KIT_MAIN)))
 
 export GOTMPDIR := $(KIT_TMP_BASE)/devkit-go/$(KIT_GOTMP_KEY)
 export GOLANGCI_LINT_CACHE := $(KIT_MAIN)/.cache/golangci
-export GOFLAGS := $(strip $(GOFLAGS) -modcacherw)
+# R-270, BOUND (REQ-2): -trimpath for every go a recipe runs, the project's own too: without it each archive and each linked binary is keyed on the
+# checkout path, so every worktree adds its own copy and none reuses another's. filter-out first, so a flag the environment or an included make
+# already carries (and a nested make's own export) stays once.
+export GOFLAGS := $(strip $(filter-out -modcacherw -trimpath,$(GOFLAGS)) -modcacherw -trimpath)
 
 KIT_CACHE_DIRS := $(GOCACHE) $(GOMODCACHE) $(GOTMPDIR) $(GOLANGCI_LINT_CACHE)
 # Create the dirs, and make .cache/ ignore itself so the repo needs no .gitignore edit for it. Done by make's own
@@ -39,7 +42,7 @@ $(KIT_CACHE_STAMP):
 # The trim stays light; its own script test lives in devkit's tests/, not in a render.
 CHECK_EXTRA += cache-trim-auto
 
-.PHONY: cache-trim cache-trim-auto cache-status kit-go-test kit-go-test-flaky kit-go-lint kit-go-fmt kit-go-grep kit-go-shape kit-go-baseline kit-go-add
+.PHONY: cache-trim cache-trim-auto cache-status kit-go-env kit-go-test kit-go-test-flaky kit-go-lint kit-go-fmt kit-go-grep kit-go-shape kit-go-baseline kit-go-add
 
 # FB-1011: PKG and DIR reach the recipe only through the environment (`$(value)`: make never expands them).
 kit-go-add: export GO_ADD_PKG := $(value PKG)
@@ -215,11 +218,17 @@ kit-go-add: ## Add a Go dependency: make kit-go-add PKG=<module>[@version] [DIR=
 	command -v go >/dev/null 2>&1 || { echo "kit-go-add: go is not on PATH: install Go" >&2; exit 2; }; \
 	cd "$$dir" && go get "$$GO_ADD_PKG" && go mod tidy && { git diff --stat -- go.mod go.sum || true; }
 
-cache-trim: ## Trim Go caches now (age + size caps)
+cache-trim: ## Trim Go caches now: cap by last use, stamp ignored
 	@bash scripts/kit/cache-trim.sh --force
 
-cache-trim-auto: ## Trim Go caches at most once per 24h
+cache-trim-auto: ## Trim Go caches: cap by last use, at most once per 24h
 	@bash scripts/kit/cache-trim.sh --auto
+
+# BOUND (REQ-2): the environment make gives every go recipe, one KEY=value line per exported GO* and KIT_GO_* variable (GOCACHE, GOMODCACHE,
+# GOTMPDIR, GOLANGCI_LINT_CACHE, GOFLAGS, KIT_GO_TEST_RUNNER, KIT_GO_TEST_FLAGS, KIT_GO_TEST_TAGS_*...), read from the recipe's own environment so
+# no script recomputes this file. A dev goal: `make -s kit-go-env`.
+kit-go-env: ## Print the Go environment make exports (GO*, KIT_GO_*), one KEY=value per line
+	@env | grep -E '^(GO[A-Z0-9_]*|KIT_GO_[A-Z0-9_]*)=' | sort
 
 cache-status: ## Show Go cache sizes
 	@for d in $(KIT_CACHE_DIRS); do \

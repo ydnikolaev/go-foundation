@@ -1,21 +1,26 @@
 #!/usr/bin/env bash
 # managed by devkit — do not edit; fix upstream in ~/Developer/projects/devkit
-# Purpose: keep the repo-local Go caches and the Go temp dir small. Safe when .cache/ does not exist yet.
+# Purpose: keep the repo-local Go caches under their caps by last use, and the Go temp dir small. Safe when .cache/ does not exist yet.
 # Usage:   scripts/kit/cache-trim.sh [--dry-run] [--force] [--auto]
-#   --auto     run at most once per 24h per checkout family (stamp <main checkout>/.artifacts/stamps/cache-trim, beside the
-#              shared caches: a trim from any worktree counts; an old per-checkout stamp is ignored, never deleted);
-#              --force ignores the stamp; a build cache over 2x its cap (hard, DK-071) bypasses it. It never runs `go clean
-#              -cache` or `go clean -modcache` (FB-1241, FB-1252: a sibling worktree may be reading them): over a cap it ages
-#              build files out and names `make cache-trim`
+#   a run      the build and golangci caches go to cache-lru.py (over its cap: oldest mtime first, down to 0.8 x cap), the
+#              mod cache to cache-mod-prune.py (over its cap: each version no go.sum of the family names, the go.sum of every
+#              go.mod dir of the main checkout and of each worktree git lists). Neither deletes anything newer than the floor,
+#              KIT_CACHE_KEEP_HOURS (Go marks an entry used by its mtime, at most an hour late; its own trim runs beside go
+#              commands the same way), so a run waits for no build, and no mode wipes a cache: nothing here runs `go clean`
+#              or `golangci-lint cache clean`. A cache left over its cap (all newer than the floor) is named in the line.
+#              Then GOTMPDIR's top-level entries older than a day go.
+#   --auto     skips (one line, no stamp, no record) when the stamp <main checkout>/.artifacts/stamps/cache-trim is under 24h
+#              and no cache is over its cap (du -sk); over a cap it runs past a fresh stamp, at most once an hour (the
+#              record's last `t`). The stamp sits beside the shared caches: a trim from any worktree counts (FB-545)
+#   --force    the same run with the stamp ignored (`make cache-trim`); a run without --auto ignores it too
 #   lock       one trim at a time per family (mkdir <stamp dir>/cache-trim.lock, held for the run, stale after 1h): the
-#              loser prints one skip line, exit 0, no stamp; --force does not override. Builds are not locked (see busy)
-#   --dry-run  report what would happen, change nothing, write no stamp
-#   busy       a go build|test|vet|install|generate or golangci-lint run of this user with its cwd in this checkout
-#              or one of its worktrees: prints one skip line, exit 0, touches nothing (no stamp); --force does not override
-#   hard       (DK-071) the build cache (GOCACHE) is over 2x KIT_CACHE_CAP_GB: the stamp skip does not starve the size. Not busy:
-#              the normal run, stamp bypassed under --auto. Busy (FB-1152): deferred whole, one line, nothing deleted, no stamp,
-#              for --force and a missing cwd reader too; no GOCACHE file goes while a go process of this family runs
-# Env:     KIT_CACHE_AGE_DAYS=7  KIT_CACHE_CAP_GB=5 (build)  KIT_MODCACHE_CAP_GB=5  KIT_GOLANGCI_CAP_GB=1
+#              loser prints one skip line, exit 0, no stamp; --force does not override
+#   --dry-run  report what a run would delete, change nothing, write no stamp and no record
+# Record:  a run that is no skip and no dry-run appends one line to <main checkout>/.artifacts/cache-trim.jsonl: {"t": <UTC
+#          ISO>, "mode": "auto"|"force", "cwd": <toplevel>, "kit": <_commit of its .copier-answers.devkit.yml or null>,
+#          "keep_h": H, "build", "golangci", "mod": <each helper's JSON object, null when it could not run>}; lines older
+#          than 30 days are dropped as it appends. Read: standards/testing-go.md#cache-cap.
+# Env:     KIT_CACHE_CAP_GB=5 (build)  KIT_MODCACHE_CAP_GB=5  KIT_GOLANGCI_CAP_GB=1  KIT_CACHE_KEEP_HOURS=3 (the floor)
 #          GOCACHE GOMODCACHE GOTMPDIR GOLANGCI_LINT_CACHE (default: <main checkout>/.cache/go/{build,mod}, .cache/golangci, and
 #          GOTMPDIR <base>/devkit-go/<main checkout path, `_` doubled then `/` made `_-`>, the Makefile's path)
 #          DEVKIT_TMP_BASE (<base>; default $HOME/Developer/.tmp when $HOME/Developer is a directory, else ${TMPDIR:-/tmp})
@@ -23,8 +28,8 @@
 # Safety:  GOCACHE, GOMODCACHE and GOLANGCI_LINT_CACHE must lie strictly inside <main checkout>/.cache/ (main from `git rev-parse
 #          --git-common-dir`); GOTMPDIR strictly inside <main checkout>/.cache/ (the old layout, still accepted) or strictly
 #          inside <base>/devkit-go/. Paths are canonicalised first, so a symlink or `..` escape is refused. Anything else: one line
-#          is printed and nothing is touched (exit 1).
-# Output:  one summary line. Exit 0 (64 on bad usage, 1 on a refused path).
+#          is printed and nothing is touched (exit 1). The helpers get only these checked roots.
+# Output:  one summary line. Exit 0 (64 on bad usage or a cap that is not a number, 1 on a refused path).
 set -uo pipefail
 
 dry=0; force=0; auto=0
@@ -37,18 +42,25 @@ for a in "$@"; do
   esac
 done
 
-age_days="${KIT_CACHE_AGE_DAYS:-7}"
 build_cap="${KIT_CACHE_CAP_GB:-5}"
 mod_cap="${KIT_MODCACHE_CAP_GB:-5}"
 lint_cap="${KIT_GOLANGCI_CAP_GB:-1}"
+keep_h="${KIT_CACHE_KEEP_HOURS:-3}"
+for v in "KIT_CACHE_CAP_GB=$build_cap" "KIT_MODCACHE_CAP_GB=$mod_cap" "KIT_GOLANGCI_CAP_GB=$lint_cap" "KIT_CACHE_KEEP_HOURS=$keep_h"; do
+  case "${v#*=}" in
+    ""|.|*[!0-9.]*|*.*.*) echo "cache-trim: ${v%%=*} must be a number, not '${v#*=}'" >&2; exit 64 ;;
+  esac
+done
 
 common="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
 if [ -z "$common" ]; then echo "cache-trim: refusing to run outside a git checkout (cannot locate <main>/.cache/)" >&2; exit 1; fi
 main="$(dirname "$common")"
+top="$(git rev-parse --show-toplevel 2>/dev/null || pwd -P)"
 # FB-545: the stamp and lock sit beside the shared caches they guard, so every worktree of the family sees them
 stamp_dir="${KIT_STAMP_DIR:-$main/.artifacts/stamps}"
 stamp="$stamp_dir/cache-trim"
 lock="$stamp_dir/cache-trim.lock"
+record="$main/.artifacts/cache-trim.jsonl"
 : "${GOCACHE:=$main/.cache/go/build}"
 : "${GOMODCACHE:=$main/.cache/go/mod}"
 # DK-061: GOTMPDIR lives outside the work tree and outside /var/folders (Spotlight indexes it): <base>/devkit-go/<leaf>,
@@ -84,42 +96,119 @@ for var in GOCACHE GOMODCACHE GOTMPDIR GOLANGCI_LINT_CACHE; do
 done
 
 kb() { if [ -d "$1" ]; then du -sk "$1" 2>/dev/null | awk '{print $1}'; else echo 0; fi; }
-over() { awk -v kb="$1" -v gb="$2" -v f="${3:-1}" 'BEGIN { exit !(kb > f * gb * 1048576) }'; }   # over <size_kb> <cap_gb> [factor]
-human() { awk -v kb="$1" 'BEGIN { printf "%.1fM", kb / 1024 }'; }
+cap_kb() { awk -v gb="$1" 'BEGIN { printf "%d", gb * 1048576 }'; }
+build_kb="$(cap_kb "$build_cap")"; mod_kb="$(cap_kb "$mod_cap")"; lint_kb="$(cap_kb "$lint_cap")"
+pre=""; [ "$dry" -eq 1 ] && pre=" (dry-run)"
+here="$(cd "$(dirname "$0")" && pwd)"
+have_py=0; command -v python3 >/dev/null 2>&1 && have_py=1
 
-actions=""
-note() { actions="${actions:+$actions, }$1"; }
-verb="removed"; [ "$dry" -eq 1 ] && verb="would remove"
+# The record's reader and writer: `last <file>` prints the epoch of the last line's t; `finish ...` prints the summary line
+# and, unless a dry-run, appends the record line, dropping lines older than 30 days. (No single quote inside: bash quotes it.)
+rec_py='
+import json, os, re, sys
+from datetime import datetime, timezone
 
-# DK-071: hard = the build cache is over 2x its cap. Measured on first use only (a normal fresh run pays no du before the
-# stamp check), then kept. Only the build cache counts; the mod and golangci caches keep their plain caps.
-hard_v=""
-hard() {
-  if [ -z "$hard_v" ]; then
-    hard_v=1
-    if [ -d "$GOCACHE" ] && over "$(kb "$GOCACHE")" "$build_cap" 2; then hard_v=0; fi
+def epoch(t):
+    try:
+        return datetime.fromisoformat(str(t).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+def t_of(line):
+    try:
+        o = json.loads(line)
+    except ValueError:
+        return None
+    return epoch(o.get("t")) if isinstance(o, dict) else None
+
+def lines(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read().splitlines()
+    except OSError:
+        return []
+
+def obj(s):
+    try:
+        o = json.loads(s) if s else None
+    except ValueError:
+        return None
+    return o if isinstance(o, dict) else None
+
+def mb(n):
+    return "%.1fM" % (n / 1048576)
+
+def kit_commit(answers):
+    try:
+        with open(answers, encoding="utf-8") as f:
+            m = re.search(r"^_commit:\s*(\S+)", f.read(), re.M)
+    except OSError:
+        return None
+    return m.group(1).strip(chr(34) + chr(39)) if m else None
+
+def finish(path, dry, mode, cwd, answers, keep_h, build, golangci, mod, notes):
+    caches = {"build": obj(build), "golangci": obj(golangci), "mod": obj(mod)}
+    kh = float(keep_h)
+    kh = int(kh) if kh == int(kh) else kh
+    verb = "would remove" if dry == "1" else "removed"
+    parts, over, sizes = [], [], []
+    for name, o in caches.items():
+        if o is None:
+            sizes.append(name + " ?")
+            continue
+        if o.get("deleted"):
+            unit = "versions" if name == "mod" else "entries"
+            parts.append("%s: %s %d %s (%s)" % (name, verb, o["deleted"], unit, mb(o["deleted_bytes"])))
+        if o.get("over"):
+            tail = " or in a go.sum" if name == "mod" else ""
+            over.append("%s over cap, all newer than %sh%s" % (name, kh, tail))
+        sizes.append("%s %s/%s" % (name, mb(o["after"]), mb(o["cap"])))
+    parts += [n for n in notes.split("\n") if n]
+    line = "cache-trim%s: %s | %s" % (" (dry-run)" if dry == "1" else "", ", ".join(parts) or "nothing to trim", " ".join(sizes))
+    if over:
+        line += " | " + ", ".join(over) + "; next: standards/testing-go.md#cache-cap"
+    if dry != "1":
+        now = datetime.now(timezone.utc)
+        rec = {"t": now.isoformat(timespec="seconds"), "mode": mode, "cwd": cwd, "kit": kit_commit(answers), "keep_h": kh}
+        rec.update(caches)
+        cut = now.timestamp() - 30 * 86400
+        kept = [l for l in lines(path) if (t_of(l) or 0) >= cut]
+        kept.append(json.dumps(rec))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            f.write("\n".join(kept) + "\n")
+        os.replace(path + ".tmp", path)
+    print(line)
+
+if sys.argv[1] == "last":
+    for l in reversed(lines(sys.argv[2])):
+        e = t_of(l)
+        if e is not None:
+            print(int(e))
+            break
+else:
+    finish(*sys.argv[2:12])
+'
+
+if [ "$auto" -eq 1 ] && [ "$force" -eq 0 ] && [ -f "$stamp" ] && [ -n "$(find "$stamp" -mtime -1 -print 2>/dev/null)" ]; then
+  overs=""
+  [ "$(kb "$GOCACHE")" -gt "$build_kb" ] 2>/dev/null && overs="$overs build"
+  [ "$(kb "$GOLANGCI_LINT_CACHE")" -gt "$lint_kb" ] 2>/dev/null && overs="$overs golangci"
+  [ "$(kb "$GOMODCACHE")" -gt "$mod_kb" ] 2>/dev/null && overs="$overs mod"
+  if [ -z "$overs" ]; then
+    echo "cache-trim: skipped (ran within the last 24h, no cache over its cap)"
+    exit 0
   fi
-  return "$hard_v"
-}
-finish() { # the shared tail: stamp (not on a dry-run) and the one summary line
-  if [ "$dry" -eq 0 ]; then
-    mkdir -p "$stamp_dir" && touch "$stamp"
-    # .artifacts/ ignores itself, so a repo needs no .gitignore edit for it
-    case "$stamp_dir" in "$main/.artifacts"|"$main/.artifacts/"*) [ -f "$main/.artifacts/.gitignore" ] || printf '*\n' >"$main/.artifacts/.gitignore" ;; esac
+  last_t=""; [ "$have_py" -eq 1 ] && last_t="$(python3 -c "$rec_py" last "$record" 2>/dev/null)"
+  if [ -n "$last_t" ] && [ $(( $(date +%s) - last_t )) -lt 3600 ]; then
+    echo "cache-trim: skipped (over cap:$overs; trimmed within the last hour)"
+    exit 0
   fi
-  local pre=""; [ "$dry" -eq 1 ] && pre=" (dry-run)"
-  echo "cache-trim${pre}: ${actions:-nothing to trim} | build $(human "$(kb "$GOCACHE")") mod $(human "$(kb "$GOMODCACHE")") golangci $(human "$(kb "$GOLANGCI_LINT_CACHE")")"
-}
-
-if [ "$auto" -eq 1 ] && [ "$force" -eq 0 ] && [ -f "$stamp" ] && [ -n "$(find "$stamp" -mtime -1 -print 2>/dev/null)" ] && ! hard; then
-  echo "cache-trim: skipped (ran within the last 24h)"
-  exit 0
 fi
 
-# Trim lock (FB-545): two cold runs of one family must not trim together. An atomic mkdir in the stamp dir, held until
-# this process exits; the loser prints one skip line and leaves everything (no stamp). A lock older than 1h is stale
-# (its owner died) and is removed. A dry-run changes nothing, so it takes no lock. Builds are not locked: go has no such
-# protocol, so the busy guard below keeps its check-then-act window.
+# Trim lock (FB-545): two runs of one family must not trim together. An atomic mkdir in the stamp dir, held until this
+# process exits; the loser prints one skip line and leaves everything (no stamp). A lock older than 1h is stale (its owner
+# died) and is removed. A dry-run changes nothing, so it takes no lock.
 if [ "$dry" -eq 0 ]; then
   mkdir -p "$stamp_dir" 2>/dev/null || true
   [ -n "$(find "$lock" -maxdepth 0 -mmin +60 -print 2>/dev/null)" ] && rmdir "$lock" 2>/dev/null
@@ -131,94 +220,42 @@ if [ "$dry" -eq 0 ]; then
   fi
 fi
 
-# Busy guard (FB-158): a go build/test/vet/install/generate or `golangci-lint run` of this user, with its working
-# directory in this checkout family (the main checkout or any worktree git lists), may be using these caches. Then the
-# run changes nothing at all (caches, GOTMPDIR and the stamp stay) and the next --auto run tries again; --force does
-# not override it. pgrep and the cwd reader (proc-cwd.py, one run per scan for every pid pgrep listed; no lsof) only read.
-# A live pid whose cwd cannot be read counts as busy (skipping is the safe side); one that ended after pgrep listed it does
-# not (a host shared with other runs sees many short go processes). A missing reader or python3 reads every pid as
-# unreadable. `go run` is not in the set: it lives as long as a dev server and would starve the trim.
-reader="${KIT_PROC_CWD:-$(cd "$(dirname "$0")" && pwd)/proc-cwd.py}"
-cands="$(pgrep -u "$(id -u)" -f '(^|/)go (build|test|vet|install|generate)( |$)|(^|/)golangci-lint run( |$)' 2>/dev/null || true)"
-cwds=""; noreader=0
-if [ -n "$cands" ]; then
-  if [ -f "$reader" ] && command -v python3 >/dev/null 2>&1; then
-    cand_arr=()
-    while IFS= read -r p; do [ -n "$p" ] && cand_arr+=("$p"); done <<<"$cands"
-    cwds="$(python3 "$reader" "${cand_arr[@]}" 2>/dev/null || true)"   # <pid> <cwd> lines, one per readable pid
-  else
-    noreader=1
-  fi
-fi
-cwd_of() { # cwd_of <pid>: its working directory from the one reader run above, or nothing
-  printf '%s\n' "$cwds" | sed -n "s/^$1 //p" | sed -n 1p
+notes=""
+note() { notes="${notes:+$notes
+}$1"; }
+dryflag=""; [ "$dry" -eq 1 ] && dryflag="--dry-run"
+
+# helper <name> <script> <root> <cap_kb> [args...]: sets helper_out to the helper's JSON object, or to nothing with a note
+helper_out=""
+helper() {
+  local name="$1" script="$here/$2" root="$3" capk="$4" rc
+  shift 4
+  helper_out=""
+  if [ "$have_py" -eq 0 ]; then note "$name: python3 missing, not trimmed"; return; fi
+  if [ ! -f "$script" ]; then note "$name: $(basename "$script") missing beside cache-trim.sh, not trimmed"; return; fi
+  helper_out="$(python3 "$script" "$root" --cap-kb "$capk" --keep-hours "$keep_h" ${dryflag:+"$dryflag"} "$@" 2>/dev/null)"; rc=$?
+  if [ "$rc" -ne 0 ]; then helper_out=""; note "$name: $(basename "$script") failed (exit $rc), not trimmed"; fi
 }
-busy_pid() { # prints the first busy pid and returns 0, else returns 1
-  local fam=() w c p r
-  c="$(canon "$main")" && [ -n "$c" ] && fam+=("$c")
-  while IFS= read -r w; do c="$(canon "$w")" && [ -n "$c" ] && fam+=("$c"); done < <(git worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p')
-  for p in $cands; do
-    c="$(cwd_of "$p")"
-    if [ -z "$c" ]; then
-      kill -0 "$p" 2>/dev/null || continue   # ended between pgrep and the read: nothing left to protect (FB-158)
-      echo "$p"; return 0
-    fi
-    c="$(canon "$c")" || { echo "$p"; return 0; }
-    for r in ${fam[@]+"${fam[@]}"}; do
-      case "$c" in "$r" | "$r"/*) echo "$p"; return 0 ;; esac
-    done
-  done
-  return 1
-}
-if bp="$(busy_pid)"; then
-  # FB-1152: a hard run does not delete anything while go runs. DK-071 trimmed the build files untouched for an hour on the claim that
-  # go touches an entry it uses at most hourly; a long `go test` of a big cache, or a build that reads an entry once, loses a file it
-  # is about to open and fails with a missing cache file. The run is deferred whole: no file, no clean, no stamp, so the next
-  # run (when go has ended) takes the hard path again; --force does not override it.
-  if hard; then
-    pre=""; [ "$dry" -eq 1 ] && pre=" (dry-run)"
-    echo "cache-trim${pre}: deferred (go running, pid $bp; build cache over 2x cap): nothing deleted until it ends"
-    exit 0
-  fi
-  if [ "$noreader" -eq 1 ]; then echo "cache-trim: no cwd reader ($reader): skipped"; exit 0; fi
-  pre=""; [ "$dry" -eq 1 ] && pre=" (dry-run)"
-  echo "cache-trim${pre}: skipped (go or golangci-lint running in this checkout, pid $bp)"
-  exit 0
+helper build cache-lru.py "$GOCACHE" "$build_kb"; build_o="$helper_out"
+helper golangci cache-lru.py "$GOLANGCI_LINT_CACHE" "$lint_kb"; lint_o="$helper_out"
+
+# The go.sum of every go.mod dir of the family: the main checkout and each worktree git lists. A checkout that cannot be
+# listed leaves the mod cache alone (a version only its go.sum names might go).
+sums=(); listed=1
+while IFS= read -r w; do
+  [ -d "$w" ] || continue   # a worktree whose directory is gone builds nothing
+  files="$(git -C "$w" ls-files -z --cached --others --exclude-standard -- go.mod '*/go.mod' 2>/dev/null | tr '\0' '\n')" || { listed=0; break; }
+  while IFS= read -r f; do
+    [ -n "$f" ] && [ -f "$w/$(dirname "$f")/go.sum" ] && sums+=("$w/$(dirname "$f")/go.sum")
+  done <<<"$files"
+done < <(git worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p')
+if [ "$listed" -eq 1 ]; then
+  helper mod cache-mod-prune.py "$GOMODCACHE" "$mod_kb" --sums ${sums[@]+"${sums[@]}"}; mod_o="$helper_out"
+else
+  mod_o=""; note "mod: a checkout of the family could not be listed, not pruned"
 fi
 
-hard && note "build cache over 2x cap"
-
-# 1. build-cache entry files past the age limit
-aged=0
-if [ -d "$GOCACHE" ]; then
-  aged="$(find "$GOCACHE" -type f -mtime "+$age_days" 2>/dev/null | wc -l | tr -d ' ')"
-  if [ "$dry" -eq 0 ] && [ "$aged" -gt 0 ]; then find "$GOCACHE" -type f -mtime "+$age_days" -delete 2>/dev/null; fi
-fi
-[ "$aged" -gt 0 ] && note "$verb $aged build files >${age_days}d"
-
-# 2. size caps -> full clean via the owning tool
-run_clean() { # run_clean <label> <cmd...>
-  local label="$1"; shift
-  if [ "$dry" -eq 1 ]; then note "would clean $label"; return; fi
-  if "$@" >/dev/null 2>&1; then note "cleaned $label"; else note "$label clean failed"; fi
-}
-# FB-1241: --auto never cleans the whole build cache. `go clean -cache` removes fresh entries and their directories too, so a go
-# of a sibling worktree the busy scan did not see (started after it) loses an entry it already looked up and fails with a missing
-# cache file. The age delete above stays (go marks an entry used on lookup, so a file older than the age is one nobody reads);
-# the cap is the manual trim's: `make cache-trim`.
-if [ -d "$GOCACHE" ] && over "$(kb "$GOCACHE")" "$build_cap"; then
-  if [ "$auto" -eq 1 ]; then note "build cache over ${build_cap}GB left for \`make cache-trim\` (a sibling build may read it)"
-  elif command -v go >/dev/null 2>&1; then run_clean "build cache (>${build_cap}GB)" go clean -cache; else note "go missing, build cache not cleaned"; fi
-fi
-if [ -d "$GOMODCACHE" ] && over "$(kb "$GOMODCACHE")" "$mod_cap"; then
-  if [ "$auto" -eq 1 ]; then note "mod cache over ${mod_cap}GB left for \`make cache-trim\` (FB-1252: a sibling build may read it)"
-  elif command -v go >/dev/null 2>&1; then run_clean "mod cache (>${mod_cap}GB)" go clean -modcache; else note "go missing, mod cache not cleaned"; fi
-fi
-if [ -d "$GOLANGCI_LINT_CACHE" ] && over "$(kb "$GOLANGCI_LINT_CACHE")" "$lint_cap"; then
-  if command -v golangci-lint >/dev/null 2>&1; then run_clean "golangci cache (>${lint_cap}GB)" golangci-lint cache clean; else note "golangci-lint missing, its cache skipped"; fi
-fi
-
-# 3. tmp entries (top level: one go-build dir per command) older than one day
+# GOTMPDIR: top-level entries (one go-build dir per command) older than one day
 tmp_n=0
 if [ -d "$GOTMPDIR" ]; then
   tmp_n="$(find "$GOTMPDIR" -mindepth 1 -maxdepth 1 -mtime +0 2>/dev/null | wc -l | tr -d ' ')"
@@ -226,7 +263,19 @@ if [ -d "$GOTMPDIR" ]; then
     find "$GOTMPDIR" -mindepth 1 -maxdepth 1 -mtime +0 -exec rm -rf {} + 2>/dev/null
   fi
 fi
-[ "$tmp_n" -gt 0 ] && note "$verb $tmp_n tmp entries >1d"
+verb="removed"; [ "$dry" -eq 1 ] && verb="would remove"
+[ "$tmp_n" -gt 0 ] && note "tmp: $verb $tmp_n entries >1d"
 
-finish
+mode="force"; [ "$auto" -eq 1 ] && [ "$force" -eq 0 ] && mode="auto"
+if [ "$dry" -eq 0 ]; then
+  mkdir -p "$stamp_dir" "$main/.artifacts" && touch "$stamp"
+  # .artifacts/ ignores itself, so a repo needs no .gitignore edit for it
+  [ -f "$main/.artifacts/.gitignore" ] || printf '*\n' >"$main/.artifacts/.gitignore"
+fi
+if [ "$have_py" -eq 1 ]; then
+  python3 -c "$rec_py" finish "$record" "$dry" "$mode" "$top" "$top/.copier-answers.devkit.yml" "$keep_h" \
+    "$build_o" "$lint_o" "$mod_o" "$notes"
+else
+  echo "cache-trim${pre}: $(printf '%s' "$notes" | tr '\n' ' ')(no record: python3 missing)"
+fi
 exit 0

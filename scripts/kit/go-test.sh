@@ -35,7 +35,7 @@
 #                              go's test cache from any worktree. It is kept between runs and held under a shared flock (python3's
 #                              fcntl: flock(1) is not on macOS) while a run is in it; at start a run takes the lock exclusively when no
 #                              other run holds it and removes what is older than a day. No python3: no lock, no sweep, the run goes on
-#          GOFLAGS             `go test` runs with -trimpath added (R-270): the build holds no work tree path, so a copy of the tree
+#          GOFLAGS             `go test` runs with -trimpath added once, when absent (R-270; make exports it already): the build holds no work tree path, so a copy of the tree
 #                              in another directory (a lane's worktree) hits the same test cache. runtime.Caller paths are then
 #                              module-relative: a test finds its files from os.Getwd, which `go test` sets to the package dir (FB-1148)
 #          HEAVY_RUN_CORES     the grant (the queue's, or the GNUmakefile shim's size): `-p <it>` goes first, unless KIT_GO_TEST_FLAGS
@@ -448,6 +448,7 @@ cov_skipped=""
 res_files=""
 seen_files=""
 go_flags="${GOFLAGS:+$GOFLAGS }-trimpath"  # R-270: through the go environment, so the echoed argv stays the project's own
+case " ${GOFLAGS:-} " in *" -trimpath "*) go_flags="${GOFLAGS:-}" ;; esac  # BOUND: added only when absent (make exports it already; this script also runs outside make)
 tests_run=""
 [ -z "$filter" ] || tests_run="^($(printf '%s' "$filter" | tr ',' '|'))\$"
 mark_red() { [ "$rc" -ge 2 ] || rc=1; }
