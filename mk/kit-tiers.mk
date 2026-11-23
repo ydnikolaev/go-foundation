@@ -44,6 +44,11 @@ kit-check-release: check ## make check plus the goals in KIT_CRITICAL (the repo'
 
 check-releas%: kit-check-release ;
 
+# `check-close`, the gate a lane close runs (standards/make.md §1): by default the light `check`, so a consumer's close runs what it
+# ran before. A repo that wants its close to run more (the nearest test files its budget fits) defines its own `check-close:`; this
+# pattern rule is tried only for a target with no recipe of its own, as `check-release`'s is, and is no `.PHONY` for the same reason.
+check-clos%: check ;
+
 # `make test` (the managed GNUmakefile: `test: kit-test`): every registered test target (an `@test-gate` line of a check map)
 # outside CHECK_DOCKER, tier full, reused from the store like `check-only`; no lint; a gate the map hides (an earlier row takes its
 # paths) is skipped with one line. `make test TESTS="<unit> ..."` runs exactly those units, each through the driver of the stack

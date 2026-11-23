@@ -15,9 +15,12 @@ node_modules`, a tree built once, in place, under the key's flock, stamped last,
 key `installed` it, `where: key`). Else the lockfile's install runs in the dir's own tree (`where: tree`, in a linked worktree with
 `why`): npm ci --prefer-offline --no-audit --no-fund (pnpm install --frozen-lockfile --prefer-offline). No install ever runs with a
 symlinked `node_modules` in place. Both static tests read text only (no node needed): `local` (workspaces, file:/link:/workspace: specs,
-the lockfile's local entries, lifecycle scripts, .npmrc) and `writers` (a vite, vitest or astro package with no `cacheDir` outside
-node_modules, a `tsBuildInfoFile` under node_modules). Rows go to <git common dir>/kit/runs.jsonl under its flock; stderr says
-`kit deps: <dir> <outcome> <key>`. Stdlib only, python3 >= 3.9, POSIX."""
+the lockfile's local entries, lifecycle scripts, .npmrc; a file: tarball the lockfile pins by integrity is none, and a key build copies
+it) and `writers` (a vite, vitest or astro package with no `cacheDir` outside node_modules, a nuxt package whose nuxt.config leaves vite's
+`cacheDir` or the `buildDir` there, a `tsBuildInfoFile` under node_modules). A postinstall made only of `nuxt prepare` (`nuxi prepare`)
+writes the project's buildDir, not node_modules: the dir links, the key build drops it, and the lane runs it after the link with
+JITI_FS_CACHE=false. A per-run scratch dir (vite's `.vite-temp`) is not a write to a key tree. Rows go to <git common dir>/kit/runs.jsonl under its flock;
+stderr says `kit deps: <dir> <outcome> <key>`. Stdlib only, python3 >= 3.9, POSIX."""
 from __future__ import annotations
 
 import datetime
@@ -43,7 +46,16 @@ LOCAL_SPECS = ("file:", "link:", "workspace:", "portal:", "./", "../", "/", "~/"
 SCRIPTS = ("preinstall", "install", "postinstall", "prepare")
 BUILDERS = ("vite", "vitest", "astro")
 CONFIGS = ("vite.config.*", "vitest.config.*", "vitest.workspace.*", "astro.config.*")
-WRITER_DIRS = (".vite", ".vite-temp", ".vitest-cache", ".astro", ".cache", ".tmp", ".vite-check-*")
+WRITER_DIRS = (".vite", ".vitest-cache", ".astro", ".cache", ".tmp", ".vite-check-*")
+# per-run tool scratch at node_modules top level, not a write to the kept tree: vite bundles its config into `.vite-temp` on
+# every run, whatever `cacheDir` says, and unlinks the file after (FB-1372)
+SCRATCH_DIRS = (".vite-temp",)
+# a root postinstall made only of this writes the project's buildDir (`.nuxt`), never node_modules (FB-1374)
+NUXT_PREPARE = re.compile(r"(nuxt|nuxi) +prepare\Z")
+# nuxt.config knobs that keep a nuxt package's writes out of node_modules: @nuxt/vite-builder puts vite's cache in
+# node_modules/.cache/vite unless `vite.cacheDir`, and @nuxt/kit moves a non-dev build to node_modules/.cache/nuxt/.nuxt unless `buildDir`
+NUXT_KNOBS = ("cacheDir", "buildDir")
+TARBALLS = (".tgz", ".tar.gz")
 INSTALL_TIMEOUT = 900
 LOCAL_MARKER_DAYS = 14
 KEY_RE = re.compile(r"[0-9a-f]{16}\Z")
@@ -114,6 +126,16 @@ def package(path: str):
     return data if isinstance(data, dict) else None
 
 
+def nuxt_prepare(data) -> str | None:
+    """The bin (`nuxt` or `nuxi`) when a package's only install script is a postinstall made of `nuxt prepare` or `nuxi prepare`, else
+    None: it writes the project's buildDir, never node_modules, so the dir may share a key tree and each lane runs it (FB-1374)."""
+    scripts = data.get("scripts") if isinstance(data, dict) else None
+    if not isinstance(scripts, dict) or [name for name in SCRIPTS if name in scripts] != ["postinstall"]:
+        return None
+    got = NUXT_PREPARE.match(str(scripts["postinstall"]).strip())
+    return got.group(1) if got else None
+
+
 def ancestors(folder: str, top: str) -> list[str]:
     """`folder` and each dir above it up to `top` (real paths)."""
     out, here = [], os.path.realpath(folder)
@@ -124,10 +146,61 @@ def ancestors(folder: str, top: str) -> list[str]:
         here = os.path.dirname(here)
 
 
+def tarball(spec: str) -> str | None:
+    """The normalized path of a `file:` spec naming a .tgz or .tar.gz inside the install dir, else None."""
+    if not spec.startswith("file:") or spec.startswith("file://"):
+        return None
+    path = os.path.normpath(spec[len("file:"):])
+    if not path.endswith(TARBALLS) or os.path.isabs(path) or path == ".." or path.startswith(".." + os.sep):
+        return None
+    return path
+
+
+def lock_reads(folder: str) -> tuple[bool, set[str]]:
+    """Read the lockfile of `folder` as text: (whether it names a local entry, the tarball paths it pins by `integrity`). A `file:`
+    tarball whose resolution carries an integrity is content the lockfile, and so the key, already pins: not a local entry (FB-1373)."""
+    name = lockfile(folder)
+    if not name:
+        return False, set()
+    text = read(os.path.join(folder, name)).decode("utf-8", "replace")
+    pinned: set[str] = set()
+    if name == "package-lock.json":
+        try:
+            stack = [json.loads(text)]
+        except ValueError:
+            return bool(re.search(r'"link"\s*:\s*true|"(?:resolved|version)"\s*:\s*"(?:file|link):', text)), pinned
+        found = False
+        while stack:
+            node = stack.pop()
+            if isinstance(node, list):
+                stack.extend(node)
+            if not isinstance(node, dict):
+                continue
+            stack.extend(node.values())
+            found = found or node.get("link") is True
+            for field in ("resolved", "version"):
+                spec = node.get(field)
+                if isinstance(spec, str) and spec.startswith(("file:", "link:")):
+                    path = tarball(spec)
+                    if path and isinstance(node.get("integrity"), str) and node["integrity"]:
+                        pinned.add(path)
+                    else:
+                        found = True
+        return found, pinned
+    for resolution in re.findall(r"resolution:\s*\{([^}]*)\}", text):
+        if re.search(r"(?:^|[\s,])integrity:\s*\S", resolution):
+            pinned.update(p for p in (tarball(s) for s in re.findall(r"""tarball:\s*['"]?(file:[^\s'"(){},]+)""", resolution)) if p)
+    specs = re.findall(r"""(?:^|[\s'"@(])((?:link|file):[^\s'"(){},:]*)""", text, re.M)
+    return any(tarball(spec) not in pinned for spec in specs), pinned
+
+
 def local(folder: str, top: str | None = None) -> list[tuple[str, str]]:
     """(file, reason) of everything that makes a shared node_modules read outside this checkout: `workspace`, `local-dep`,
-    `install-script`, `npmrc`. Read as text; empty when the dir is shareable."""
+    `install-script`, `npmrc`. Read as text; empty when the dir is shareable. A `file:` tarball inside the dir that the lockfile
+    pins by integrity is not a local dep (FB-1373); a `file:` dir is. A postinstall made only of `nuxt prepare` is no install
+    script (FB-1374)."""
     top = top or Repo().top
+    lock_local, pinned = lock_reads(folder)
     found = []
     for here in ancestors(folder, top):
         data = package(os.path.join(here, "package.json"))
@@ -142,19 +215,15 @@ def local(folder: str, top: str | None = None) -> list[tuple[str, str]]:
     else:
         for field in DEPS:
             specs = data.get(field)
-            if isinstance(specs, dict) and any(isinstance(v, str) and v.startswith(LOCAL_SPECS) for v in specs.values()):
+            if isinstance(specs, dict) and any(isinstance(v, str) and v.startswith(LOCAL_SPECS) and tarball(v) not in pinned
+                                               for v in specs.values()):
                 found.append((path, "local-dep"))
                 break
         scripts = data.get("scripts")
-        if isinstance(scripts, dict) and any(name in scripts for name in SCRIPTS):
+        if isinstance(scripts, dict) and any(name in scripts for name in SCRIPTS) and nuxt_prepare(data) is None:
             found.append((path, "install-script"))
-    name = lockfile(folder)
-    if name:
-        text = read(os.path.join(folder, name)).decode("utf-8", "replace")
-        pattern = (r'"link"\s*:\s*true|"(?:resolved|version)"\s*:\s*"(?:file|link):' if name == "package-lock.json"
-                   else r"""(?:^|[\s'"@(])(?:link|file):""")
-        if re.search(pattern, text, re.M):
-            found.append((os.path.join(folder, name), "local-dep"))
+    if lock_local:
+        found.append((os.path.join(folder, lockfile(folder) or ""), "local-dep"))
     if os.path.exists(os.path.join(folder, ".npmrc")):
         found.append((os.path.join(folder, ".npmrc"), "npmrc"))
     return found
@@ -173,7 +242,8 @@ def packages_under(folder: str) -> list[str]:
 
 def writers(folder: str) -> list[tuple[str, str]]:
     """(file, reason) of everything a gate may write inside node_modules: a vite, vitest or astro package whose config sets no
-    `cacheDir` (or one under node_modules), a `tsBuildInfoFile` under node_modules. Read as text; empty when safe."""
+    `cacheDir` (or one under node_modules), a nuxt package whose nuxt.config sets no `cacheDir` or `buildDir` (or one under
+    node_modules, FB-1374), a `tsBuildInfoFile` under node_modules. Read as text; empty when safe."""
     found = []
     for here in packages_under(folder):
         names = sorted(os.listdir(here))
@@ -191,6 +261,18 @@ def writers(folder: str) -> list[tuple[str, str]]:
                     found.append((os.path.join(here, name), "no-cachedir"))
             if configs and all(n.startswith("vitest.workspace.") for n in configs):
                 found.append((os.path.join(here, configs[0]), "no-cachedir"))
+        if isinstance(data, dict) and any(isinstance(data.get(f), dict) and "nuxt" in data[f] for f in DEPS):
+            configs = [n for n in names if fnmatch.fnmatch(n, "nuxt.config.*")]
+            if not configs:
+                found.append((os.path.join(here, "package.json"), "no-nuxt-config"))
+            for name in configs:
+                text = read(os.path.join(here, name)).decode("utf-8", "replace")
+                for knob in NUXT_KNOBS:
+                    got = re.search(rf"""\b{knob}\s*:\s*(['"`])([^'"`]*)\1""", text)
+                    if got and "node_modules" in got.group(2):
+                        found.append((os.path.join(here, name), f"{knob.lower()}-in-node_modules"))
+                    elif not got:
+                        found.append((os.path.join(here, name), f"no-{knob.lower()}"))
         for name in names:
             if name.startswith("tsconfig") and name.endswith(".json"):
                 text = read(os.path.join(here, name)).decode("utf-8", "replace")
@@ -201,12 +283,23 @@ def writers(folder: str) -> list[tuple[str, str]]:
 
 
 def written(modules: str) -> list[str]:
-    """The writer dirs (`.vite`, `.cache`, `.tmp`, ...) present directly under a node_modules."""
+    """The writer dirs (`.vite`, `.cache`, `.tmp`, ...) present directly under a node_modules; a scratch dir is never one."""
     try:
         names = os.listdir(modules)
     except OSError:
         return []
-    return sorted(n for n in names if any(fnmatch.fnmatch(n, pat) for pat in WRITER_DIRS))
+    return sorted(n for n in names if n not in SCRATCH_DIRS and any(fnmatch.fnmatch(n, pat) for pat in WRITER_DIRS))
+
+
+def unscratch(modules: str) -> None:
+    """Remove each empty scratch dir directly under a node_modules: a dir a running tool still holds a file in is kept."""
+    for name in SCRATCH_DIRS:
+        path = os.path.join(modules, name)
+        if os.path.isdir(path) and not os.path.islink(path):
+            try:
+                os.rmdir(path)
+            except OSError:
+                pass  # not empty: a run is using it, or a killed one left its file; written() ignores it either way
 
 
 def stamp_of(modules: str) -> str:
@@ -264,17 +357,24 @@ def remove_tree(path: str) -> None:
 
 
 def build(repo: Repo, folder: str, label: str, k: str, name: str, tag: str) -> str | None:
-    """Build the key tree of `k` in place under the key's flock (the caller holds it): copy package.json and the lockfile, install with
-    the tree as cwd, scan for an outward link, stamp last. None when stamped; else the entry the scan refused (`<key>.local` is written)."""
+    """Build the key tree of `k` in place under the key's flock (the caller holds it): copy package.json (less a `nuxt prepare`
+    postinstall) and the lockfile, install with the tree as cwd, scan for an outward link, stamp last. None when stamped; else the
+    entry the scan refused (`<key>.local` is written)."""
     tree = repo.tree(k)
     if os.path.lexists(tree):
         if stamp_of(repo.nm(k)) == k and not os.path.islink(tree):
             return None
         remove_tree(tree)  # an unstamped tree: a red or killed build
     os.makedirs(tree)
-    for item in ("package.json", name):
+    for item in ("package.json", name, *sorted(lock_reads(folder)[1])):  # a pinned tarball sits where the lockfile names it
         if os.path.isfile(os.path.join(folder, item)):
+            os.makedirs(os.path.dirname(os.path.join(tree, item)), exist_ok=True)
             shutil.copyfile(os.path.join(folder, item), os.path.join(tree, item))
+    data = package(os.path.join(folder, "package.json"))
+    if nuxt_prepare(data):  # FB-1374: prepare in the key tree would write its own buildDir and caches there; each lane runs it
+        data["scripts"] = {n: s for n, s in data["scripts"].items() if n != "postinstall"}
+        with open(os.path.join(tree, "package.json"), "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(data, indent=2) + "\n")
     try:
         install(label, tree, name, tag)
     except Fail:
@@ -290,6 +390,31 @@ def build(repo: Repo, folder: str, label: str, k: str, name: str, tag: str) -> s
     with open(os.path.join(repo.nm(k), STAMP), "w", encoding="utf-8") as handle:
         handle.write(k + "\n")
     return None
+
+
+def prepare(folder: str, label: str, tag: str) -> None:
+    """After a link: run the dir's `nuxt prepare` (FB-1374) in the dir, so its buildDir exists per lane, with JITI_FS_CACHE=false so
+    loading nuxt.config writes no jiti cache into the shared tree. A missing bin, a timeout or a non-zero exit removes the link (the
+    next ensure links and prepares again) and is a Fail whose text ends in `next:`."""
+    program = nuxt_prepare(package(os.path.join(folder, "package.json")))
+    if program is None:
+        return
+    modules, command = os.path.join(folder, "node_modules"), f"{program} prepare"
+    bins = os.path.join(os.path.abspath(modules), ".bin")
+    if not os.path.isfile(os.path.join(bins, program)):
+        os.unlink(modules)
+        raise Fail(f"{tag} {command} in {label} is not in node_modules/.bin · next: add nuxt to the package, then {command} there")
+    print(f"{tag} {command} in {label} (linked)", file=sys.stderr, flush=True)
+    env = {**os.environ, "JITI_FS_CACHE": "false", "PATH": bins + os.pathsep + os.environ.get("PATH", "")}
+    try:
+        code = subprocess.run([os.path.join(bins, program), "prepare"], cwd=folder, stdout=sys.stderr, env=env,
+                              timeout=INSTALL_TIMEOUT).returncode
+    except subprocess.TimeoutExpired:
+        os.unlink(modules)
+        raise Fail(f"{tag} {command} in {label} timed out after {INSTALL_TIMEOUT} s · next: run it there and read its output") from None
+    if code != 0:
+        os.unlink(modules)
+        raise Fail(f"{tag} {command} in {label} exited {code} · next: run it there and read its output")
 
 
 def refusal(repo: Repo, folder: str, k: str) -> str | None:
@@ -328,6 +453,7 @@ def settle(repo: Repo, folder: str, label: str, k: str, name: str, tag: str) -> 
             bad = None if built else build(repo, folder, label, k, name, tag)
             if bad is None:
                 os.symlink(repo.nm(k), modules)
+                prepare(folder, label, tag)
                 return {"outcome": "linked"} if built else {"outcome": "installed", "where": "key"}
             why = "local-scan"
         if why == "tree":
@@ -375,10 +501,13 @@ def ensure(folder: str, tag: str = TAG, repo: Repo | None = None) -> dict | None
 
 
 def after(folders: list[str]) -> list[str]:
-    """After the units ran: the dirs among `folders` whose linked key tree gained a writer dir, each logged `linked-written`."""
+    """After the units ran: the dirs among `folders` whose linked key tree gained a writer dir, each logged `linked-written`. An empty
+    scratch dir the run left in a linked tree is removed."""
     out = []
     for folder in folders:
         modules = os.path.join(folder or ".", "node_modules")
+        if os.path.islink(modules):
+            unscratch(modules)
         if os.path.islink(modules) and written(modules):
             out.append(folder or ".")
             print(f"{TAG} {folder or '.'} linked-written {os.path.basename(os.path.dirname(os.readlink(modules)))} "
