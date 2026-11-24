@@ -18,7 +18,10 @@
 // Config.Namespace: the 8 hex of a test database becomes the hash of the namespace, and the 8 hex of a template the
 // hash of the namespace and the package directory.
 //
-// A killed run can leave databases behind; the next run of the same test drops its own, and nothing sweeps the rest.
+// A database is dropped only when no live process uses it. Each process holds a session advisory lock on every
+// database and template it uses; a drop of anything else (a leftover of the same name, a sweep of the checkout's
+// databases whose owner died, a stale template) takes the lock first and skips what is held. So two runs of one test at
+// once get two databases, and a cleanup, a clone or a sweep never ends another process's sessions.
 //
 // Standard library only.
 package testdb
@@ -121,14 +124,27 @@ func create(t testing.TB, cfg Config, e env) string {
 		t.Fatalf("testdb: template: %s", redact(err.Error(), raw))
 		return ""
 	}
-	name := testName(scope(cfg.Namespace, pkg), pkg, t.Name(), nextCall(pkg, t.Name()))
+	locks, err := sessionOf(ctx, admin)
+	if err != nil {
+		t.Fatalf("testdb: %s", redact(err.Error(), raw))
+		return ""
+	}
+	// The name is claimed, by a lock a live process cannot lose, before anything is dropped or created: see liveness.go.
+	name, err := claimDatabase(ctx, locks, scope(cfg.Namespace, pkg), pkg, t.Name(), nextCall(pkg, t.Name()))
+	if err != nil {
+		t.Fatalf("testdb: claim a database for %s: %s", t.Name(), redact(err.Error(), raw))
+		return ""
+	}
 	if err := cloneInto(ctx, admin, tmpl, name); err != nil {
+		locks.release(ctx, dbLockKind, name)
 		t.Fatalf("testdb: create database %s from %s: %s", name, tmpl, redact(err.Error(), raw))
 		return ""
 	}
 	t.Cleanup(func() {
 		dctx, dcancel := context.WithTimeout(context.Background(), setupTimeout)
 		defer dcancel()
+		// The lock is released after the drop, so a sweep never sees this database free while it still exists.
+		defer locks.release(dctx, dbLockKind, name)
 		if err := dropDatabase(dctx, admin, name); err != nil {
 			t.Logf("testdb: drop database %s: %s (non-fatal)", name, redact(err.Error(), raw))
 		}
@@ -167,7 +183,7 @@ func adminDB(ctx context.Context, driver, raw string) (*sql.DB, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w (does the test binary import the %q driver?)", err, driver)
 	}
-	db.SetMaxOpenConns(adminConns)
+	db.SetMaxOpenConns(adminConns + 1) // one more: the lock session (liveness.go) takes a connection for good
 	db.SetConnMaxIdleTime(time.Minute)
 	if err := db.PingContext(ctx); err != nil {
 		_ = db.Close()
@@ -177,7 +193,8 @@ func adminDB(ctx context.Context, driver, raw string) (*sql.DB, error) {
 	return db, nil
 }
 
-// cloneInto drops a leftover database of the same name, then copies tmpl into it.
+// cloneInto drops a leftover database of the same name, then copies tmpl into it. The caller holds name's lock, so no
+// live process owns a leftover there.
 func cloneInto(ctx context.Context, admin *sql.DB, tmpl, name string) error {
 	if err := dropDatabase(ctx, admin, name); err != nil {
 		return fmt.Errorf("drop leftover: %w", err)
@@ -191,6 +208,8 @@ func cloneInto(ctx context.Context, admin *sql.DB, tmpl, name string) error {
 	})
 }
 
+// dropDatabase force-drops name. Only the owner of name's lock calls it, on its own database or on a leftover no live
+// process holds: FORCE ends sessions, so it must never reach a database another process uses.
 func dropDatabase(ctx context.Context, admin *sql.DB, name string) error {
 	if _, err := admin.ExecContext(ctx, "DROP DATABASE IF EXISTS "+quote(name)+" WITH (FORCE)"); err != nil {
 		return fmt.Errorf("exec: %w", err)

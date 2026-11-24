@@ -107,10 +107,17 @@ func templateName(key, digest12 string) string { return templateFamily(key) + di
 
 // testName is the database of one New call: t_<ns>_<16 hex of the package and the test>. The nth call (n > 0) of one
 // test in one process gets its own name, so the second never drops the first's database.
-func testName(ns, pkg, test string, n int) string {
+func testName(ns, pkg, test string, n int) string { return testNameSlot(ns, pkg, test, n, 0) }
+
+// testNameSlot is testName for one of several live processes that run the same test: slot 0 is testName, a higher slot
+// has a name of its own, so a process that finds slot 0 held by a live one takes the next.
+func testNameSlot(ns, pkg, test string, n, slot int) string {
 	parts := []string{pkg, test}
 	if n > 0 {
 		parts = append(parts, strconv.Itoa(n))
+	}
+	if slot > 0 {
+		parts = append(parts, "slot"+strconv.Itoa(slot))
 	}
 	return testPrefix + ns + "_" + hash(parts...)[:16]
 }

@@ -37,10 +37,14 @@ go-foundation is public: no GOPRIVATE, no token, no vendoring. The test server i
 | `Config.Migrate` | applies the schema to the template database given by its DSN, once per template | none, an empty template |
 | `Config.Namespace` | tells checkouts apart when their module roots do not (see below) | empty: the module root decides |
 
-Names are fixed: a template is `tmpl_<8 hex of the package directory>_<12 hex of the migrations>`, a test's database is
+Names are fixed (a test's name has a second form, below): a template is `tmpl_<8 hex of the package directory>_<12 hex of the migrations>`, a test's database is
 `t_<8 hex of the module root>_<16 hex of the package and the test>`, each at most 63 bytes. The module root is the
 nearest `go.mod` above the working directory, found in process, so a worktree needs no environment variable (an
 environment variable would put the worktree into `go test`'s cache key).
+
+When a live process of the same checkout already holds a test's database name (the same test of the same package in
+two test binaries at once), the second process takes the next of 256 names of that test, `t_<8 hex>_<16 hex>` with the
+slot mixed into the hash: the shape is unchanged, the first name is the one above.
 
 Checkouts whose `go.mod` sits at the same path share those hashes: every checkout's container builds at one `WORKDIR`
 (say `/src`), so two of them on one Postgres would drop each other's `t_` databases and idle templates. Set
@@ -153,7 +157,12 @@ func TestOrders(t *testing.T) {
 - Do not call `New` outside a test, and do not call it twice for one database: a second call in the same test gets a
   second database.
 - Do not run it against a server you care about: it creates and drops databases named `tmpl_*` and `t_*`.
-- Do not expect a sweep: a killed run leaves its databases behind, the next run of the same test drops its own, and the
-  rest go with the server's volume. A package's templates of older migration digests are dropped once no session holds
+- Do not expect a drop of anything a live process uses. A process holds a Postgres session advisory lock on every
+  database and template it uses, so the same test of one package in two test binaries at once gets two databases (the
+  second takes a name of its own), and a clone, a cleanup, a sweep or a prune never ends another process's sessions
+  (`WITH (FORCE)` runs only on a database whose lock is held by its own process or by nobody). The first template a
+  process uses also sweeps the checkout's `t_` databases whose owner is gone; a killed run's databases go then. Every
+  process of a checkout must reach the server through one admin database (the one in `TESTDB_URL`): advisory locks
+  are per database. A package's templates of older migration digests are dropped once no process or session holds
   them.
 - Do not copy this package. Extend it here; a copy carries `go-foundation-copy: testdb@<sha>` and a removal row.

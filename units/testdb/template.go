@@ -37,11 +37,21 @@ func ensureTemplate(ctx context.Context, admin *sql.DB, s tmplSpec) (string, err
 	if templateReady[s.raw+"\x00"+name] {
 		return name, nil
 	}
+	// Use first, build second: a shared lock, so every process of the package holds the template at once, and taken
+	// before the build so no prune can drop it between the build and the clone (liveness.go).
+	locks, err := sessionOf(ctx, admin)
+	if err != nil {
+		return "", err
+	}
+	if err := locks.holdShared(ctx, useLockKind, name); err != nil {
+		return "", err
+	}
 	if err := buildTemplate(ctx, admin, s, name); err != nil {
 		return "", err
 	}
 	templateReady[s.raw+"\x00"+name] = true
 	pruneStale(ctx, admin, s, name)
+	sweepDead(ctx, admin, s.raw, scope(s.cfg.Namespace, s.pkg))
 	return name, nil
 }
 
@@ -67,7 +77,8 @@ func buildTemplate(ctx context.Context, admin *sql.DB, s tmplSpec, name string) 
 	if exists && comment == readyMarker {
 		return nil
 	}
-	// Missing, or left half built by a killed run or a failed migration: build from scratch.
+	// Missing, or left half built by a killed run or a failed migration: build from scratch. FORCE is safe here: the
+	// build lock is held, so no builder is alive, and a template without the ready marker is never handed to a clone.
 	if _, err := conn.ExecContext(ctx, "DROP DATABASE IF EXISTS "+quote(name)+" WITH (FORCE)"); err != nil {
 		return fmt.Errorf("drop half-built %s: %w", name, err)
 	}
@@ -103,12 +114,18 @@ func inspect(ctx context.Context, conn *sql.Conn, name string) (exists bool, com
 	return true, c.String, nil
 }
 
-// pruneStale drops the other templates of this package in this Namespace (the family carries both): those of older migration digests are dead weight. A template
-// this process has built or used stays (one package may use several migration sets), and one a session still holds
-// stays too, because the drop is refused; neither is an error. The caller holds templateMu.
+// pruneStale drops the other templates of this package in this Namespace (the family carries both): those of older
+// migration digests are dead weight. A template a live process holds (this one or another, by the lock of
+// ensureTemplate) stays, and one a session still holds stays too, because the drop is refused (no FORCE); neither is
+// an error. The caller holds templateMu.
 func pruneStale(ctx context.Context, admin *sql.DB, s tmplSpec, keep string) {
 	family := templateFamily(templateKey(s.cfg.Namespace, s.pkg))
-	rows, err := admin.QueryContext(ctx,
+	conn, err := admin.Conn(ctx) // a session of its own: the process's lock session would re-enter its own locks
+	if err != nil {
+		return
+	}
+	defer func() { _ = conn.Close() }()
+	rows, err := conn.QueryContext(ctx,
 		"SELECT datname FROM pg_database WHERE left(datname, "+fmt.Sprint(len(family))+") = "+literal(family))
 	if err != nil {
 		return
@@ -122,6 +139,6 @@ func pruneStale(ctx context.Context, admin *sql.DB, s tmplSpec, keep string) {
 	}
 	_ = rows.Close()
 	for _, n := range stale {
-		_, _ = admin.ExecContext(ctx, "DROP DATABASE IF EXISTS "+quote(n))
+		dropIfUnowned(ctx, conn, useLockKind, n, false)
 	}
 }

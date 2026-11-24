@@ -4,3 +4,6 @@ units/testdb	TestRoundTrip_TwoNamespacesAtOnce	needs TESTDB_URL, an admin DSN of
 units/testdb	TestRoundTrip_TwoConfigNamespacesOnOneDir	needs TESTDB_URL, an admin DSN of a Postgres 15+; run by hand with -v
 units/testdb	TestRoundTrip_PruneAndLeftover	needs TESTDB_URL, an admin DSN of a Postgres 15+; run by hand with -v
 units/testdb	TestRoundTrip_HalfBuiltTemplateIsRebuilt	needs TESTDB_URL, an admin DSN of a Postgres 15+; run by hand with -v
+units/testdb	TestLiveness_SameTestInTwoProcessesNeverShareADatabase	needs TESTDB_URL, an admin DSN of a Postgres 15+; run by hand with -v
+units/testdb	TestLiveness_SweepSparesALiveOwnerAndDropsADeadOne	needs TESTDB_URL, an admin DSN of a Postgres 15+; run by hand with -v
+units/testdb	TestLiveness_PruneSparesATemplateAnotherProcessUses	needs TESTDB_URL, an admin DSN of a Postgres 15+; run by hand with -v
