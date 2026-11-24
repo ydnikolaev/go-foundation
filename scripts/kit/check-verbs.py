@@ -260,12 +260,14 @@ def retire_hits(db: Database) -> list[dict[str, str]]:
     return hits
 
 
-def v1(db: Database, goals: list[str]) -> list[str]:
+def v1(db: Database) -> list[str]:
     held = lambda name: name in db.rules if name in ("test", "lint", "fmt") else db.defined(name)  # `lint` is bare while LINT_ALL is empty
     out = [f"{TAG} V1 {name}: not defined (the seed Makefile has it)" for name in REQUIRED if not held(name)]
     docker = db.rules.get("check-docker")
     real = bool(docker and [p for p in docker.prereqs if p != "kit-verbs"])
-    if not real and (Path("mk/kit-docker.mk").is_file() or "check-docker" in goals):
+    # the docker module's file makes check-docker a required verb; a typed `make check-docker` without it is make's own
+    # `No rule to make target` (standards/make.md §2), never a refusal here
+    if not real and Path("mk/kit-docker.mk").is_file():
         out.append(f"{TAG} V1 check-docker: not defined (the docker module is on; the seed has `check-docker: kit-docker-need check-full $(CHECK_DOCKER)`)")
     for name in SYNONYMS:
         if name in db.rules and not foreign(db, name):
@@ -425,9 +427,8 @@ def main() -> int:
     cs = load("select")
     try:
         db = database()
-        goals = os.environ.get("KIT_GOALS", "").split()
         docker = ["check-docker", *cs.csv_names(root, "KIT_DOCKER_TARGETS")]
-        found = {"V1": v1(db, goals), "V2": v2(db), "V3": v3(db, docker) + once(db, root, cs), "V4": v4(root, cs), "V5": v5(root, cs), "V6": v6(db, root, cs)}
+        found = {"V1": v1(db), "V2": v2(db), "V3": v3(db, docker) + once(db, root, cs), "V4": v4(root, cs), "V5": v5(root, cs), "V6": v6(db, root, cs)}
     except (cs.Stop, Unreadable) as stop:
         print("\n".join(stop.lines) if isinstance(stop, cs.Stop) else stop, file=sys.stderr)
         return 2

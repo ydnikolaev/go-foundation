@@ -18,7 +18,9 @@ and the row says `judged: true` (the call that wrote it judged every coverage un
 A Go unit's inputs hold no floors file, so Go keeps the `cover` rule. When the units list `covers` (the coverage units a unit
 reaches), each digest gains a part `peers`, the sorted ids of the other listed units sharing a covers entry, so adding or
 deleting a test moves the digest of every test reaching its directories; and a floored full ask runs, with each unit it runs,
-every unit linked to it through shared covers entries (reason `peer`), so each directory it touches is complete in that call.
+every unit linked to it through shared covers entries (reason `peer`), so each directory it touches is complete in that call. A
+light ask with changed paths runs, beside the units the diff re-keyed, each green unit whose covers hold the directory of a changed
+path (reason `peer`, not transitively; a slow one stays unrun), so the adapter judges that directory's floor (FLOORJUDGE).
 Known limit: covers is the adapter's static graph, so a test that reaches a directory only dynamically is no peer, and deleting
 it moves no digest; only a run that reuses nothing judges that directory then.
 The digest holds the Go test tags (FB-1217) and the values of KIT_GO_TEST_FLAGS and KIT_GO_TEST_RUNNER (FB-1303). The light tier runs every unit-tier unit with no green row, whatever its price, and prints `left for check-full: <stack>:<id>`
@@ -41,6 +43,7 @@ import importlib.util
 import io
 import json
 import os
+import posixpath
 import subprocess
 import sys
 import tempfile
@@ -188,6 +191,11 @@ def drive(stack: str, typed: list[str], filt: str) -> int:
         else:
             todo.append(uid)
             why.setdefault(uid, "typed" if typed else "sweep" if tier == "sweep" else cs.miss(name, parts[uid], ask) or "other")
+    if ask == "light" and peers is not None and changed and reused:
+        for uid in touching(listed, reused, changed):  # FLOORJUDGE: a changed directory's reachers all run, so its floor is judged
+            reused.pop(uid)
+            todo.append(uid)
+            why[uid] = "peer"
     if floored and peers is not None and todo:
         for uid in linked(todo, peers, parts):  # each directory a run unit covers is complete in this call
             reused.pop(uid, None)
@@ -229,6 +237,14 @@ def peers_of(listed: dict[str, dict]) -> dict[str, list[str]] | None:
         for entry in entries:
             reach.setdefault(entry, set()).add(uid)
     return {uid: sorted(set().union(*(reach[entry] for entry in covers.get(uid, ()))) - {uid}) for uid in listed}
+
+
+def touching(listed: dict[str, dict], reused, changed) -> list[str]:
+    """The unit-tier units of `reused` whose `covers` hold the directory of a changed path (`.` for a top-level file), in the order
+    of `reused`: not transitive, and a slow unit is left out (the light tier never runs one)."""
+    dirs = {posixpath.dirname(path) or "." for path in changed}
+    return [uid for uid in reused if isinstance(listed[uid].get("covers"), list) and dirs & {str(e) for e in listed[uid]["covers"]}
+            and tier_of(bool(listed[uid].get("needs")), listed[uid].get("tier")) != "slow"]
 
 
 def linked(todo: list[str], peers: dict[str, list[str]], among) -> list[str]:

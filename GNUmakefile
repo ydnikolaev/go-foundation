@@ -16,10 +16,14 @@
 # After Makefile is read, the branch that reads it adds the vocabulary's prerequisite-only lines (standards/make.md §1): `kit-verbs`
 # (scripts/kit/check-verbs.py) runs before check, check-full and (docker module on: mk/kit-docker.mk) check-docker whatever recipe the project gave them, and test, lint
 # and fmt exist in every repo (`test` runs the registered test targets, `lint` and `fmt` the project's LINT_ALL and FMT_ALL).
-# The first make inside a hold of a gate goal (check, check-full, check-docker, sweep) on make >= 4.4 runs kit-verbs (and,
-# for check-docker, kit-docker-need) first, then the goals at the grant (`-j$(HEAVY_RUN_CORES) -O -k`; KIT_JOBS marks that
-# make, whose kit-verbs already ran); the hold's recipe drops a typed -j and jobserver, so the grant wins.
-# Order-only lines (only when a gate goal is asked: a goal typed by hand keeps its order) keep the seed's order: kit-verbs first, then (check-docker) kit-docker-need, the full gate's items,
+# Preflight (standards/make.md ## Preflight): an entry is a command-line goal `check`, a heavy goal or `kit-*-test` (none in a
+# dry run -n/-q/-t); its make runs in two phases, in the hold or bare: `kit-preflight` (kit-verbs first when a gate goal is
+# asked, then scripts/kit/preflight.py) as a make of its own, and only when it is green the goals (KIT_PREFLIGHT marks that make
+# and every make under it: preflight ran). KIT_ENTRY carries the entries from the level-0 make to the make inside the hold.
+# The first make inside a hold of a gate goal (check, check-full, check-docker, sweep) on make >= 4.4 runs the goals at the
+# grant (`-j$(HEAVY_RUN_CORES) -O -k`; KIT_JOBS marks that make, whose kit-verbs already ran) after phase 1 (and, for
+# check-docker, kit-docker-need); the hold's recipe drops a typed -j and jobserver, so the grant wins.
+# Order-only lines (only when a gate goal is asked: a goal typed by hand keeps its order) keep the seed's order: kit-preflight first, then (check-docker) kit-docker-need, the full gate's items,
 # CHECK_DOCKER (each item after them but the leak gate, which waits for CHECK_DOCKER: `| check-full` would be a cycle).
 # Those lines are read only in a kit render (`.devkit/config.env` exists): a copy made by /devkit:apply-ops has no kit scripts, so no vocabulary.
 kit_conf := .devkit/config.env
@@ -60,10 +64,12 @@ kit_dry := $(findstring n,$(firstword -$(MAKEFLAGS)))$(findstring q,$(firstword 
 KIT_HEAVY_RUN := $(wildcard $(or $(DEVKIT_HOST),$(HOME)/Developer/_ops)/scripts/heavy_run.py)
 kit_outer := $(if $(HEAVY_RUN_SLOT)$(kit_dry),,$(if $(kit_heavy),$(KIT_HEAVY_RUN),$(if $(kit_dev)$(if $(MAKECMDGOALS),,x),,$(KIT_HEAVY_RUN))))
 kit_wait := $(if $(kit_heavy),,--no-wait )
+kit_entry := $(if $(kit_dry),,$(filter check $(kit_heavy) kit-%-test,$(MAKECMDGOALS)))
 kit_slot_cores := $(if $(kit_heavy),$(kit_cores),2)
 endif
 
 ifneq ($(kit_outer),)
+export KIT_ENTRY := $(kit_entry)
 kit_first := $(firstword $(MAKECMDGOALS))
 .PHONY: $(MAKECMDGOALS)
 # The hold's make gets the flags without -j and the jobserver and the command-line variables (the text after ` -- `) as the shell
@@ -79,13 +85,15 @@ export GOMAXPROCS := $(HEAVY_RUN_CORES)
 endif
 kit_pre44 := $(filter 0.% 1.% 2.% 3.% 4.0 4.0.% 4.1 4.1.% 4.2 4.2.% 4.3 4.3.%,$(MAKE_VERSION))
 kit_grant := $(if $(HEAVY_RUN_SLOT),$(if $(HEAVY_RUN_CORES),$(if $(KIT_JOBS)$(kit_pre44),,$(filter check check-full check-docker sweep,$(MAKECMDGOALS)))))
-ifneq ($(if $(kit_grant),$(wildcard .devkit/config.env)),)
-# The grant in two phases (LR-8): the preflights one make each, the first red ends the run before any other target starts
-# (a `.WAIT` group's members have no order-only line), then the gate at the grant; a typed -jN at level 0 stays its own.
+kit_gates := $(filter check check-full check-docker sweep,$(MAKECMDGOALS))
+kit_pf := $(if $(KIT_PREFLIGHT)$(KIT_JOBS),,$(if $(filter 0,$(MAKELEVEL)),$(kit_entry),$(if $(HEAVY_RUN_SLOT),$(filter $(KIT_ENTRY),$(MAKECMDGOALS)))))
+ifneq ($(if $(kit_grant)$(kit_pf),$(wildcard .devkit/config.env)),)
+# Two phases (LR-8): the preflights, one make each, the first red ends the run before any other target starts (a `.WAIT`
+# group's members have no order-only line), then the goals, at the grant for a gate goal; a typed -jN at level 0 stays its own.
 kit_first := $(firstword $(MAKECMDGOALS))
 .PHONY: $(MAKECMDGOALS)
 $(kit_first):
-	+@$(MAKE) --no-print-directory kit-verbs KIT_GOALS='$(MAKECMDGOALS)'$(if $(wildcard mk/kit-docker.mk),$(if $(filter check-docker,$(MAKECMDGOALS)), && $(MAKE) --no-print-directory kit-docker-need)) && KIT_JOBS=$(HEAVY_RUN_CORES) $(MAKE) --no-print-directory $(if $(filter --jobserver-auth=%,$(MAKEFLAGS)),,-j$(HEAVY_RUN_CORES)) -O -k $(MAKECMDGOALS)
+	+@$(MAKE) --no-print-directory kit-preflight KIT_GOALS='$(MAKECMDGOALS)'$(if $(kit_gates),, KIT_VERBS=skip)$(if $(kit_grant),$(if $(wildcard mk/kit-docker.mk),$(if $(filter check-docker,$(MAKECMDGOALS)), && $(MAKE) --no-print-directory kit-docker-need))) && $(if $(kit_grant),KIT_JOBS=$(HEAVY_RUN_CORES) )$(MAKE) --no-print-directory KIT_PREFLIGHT=ran$(if $(kit_grant), $(if $(filter --jobserver-auth=%,$(MAKEFLAGS)),,-j$(HEAVY_RUN_CORES)) -O -k,$(if $(kit_gates), KIT_VERBS=ran)) $(MAKECMDGOALS)
 $(filter-out $(kit_first),$(MAKECMDGOALS)): $(kit_first) ;
 else
 ifneq ($(kit_grant),)
@@ -94,13 +102,14 @@ export KIT_JOBS := $(HEAVY_RUN_CORES)
 endif
 include Makefile
 ifneq ($(wildcard .devkit/config.env),)
-.PHONY: kit-verbs test lint fmt
-kit-verbs: export KIT_GOALS := $(MAKECMDGOALS)
-kit-verbs: export KIT_MAKE := $(MAKE)
-kit-verbs: ; @$(if $(KIT_JOBS),:,python3 scripts/kit/check-verbs.py)
+.PHONY: kit-verbs kit-preflight test lint fmt
+kit-verbs kit-preflight: export KIT_GOALS := $(MAKECMDGOALS)
+kit-verbs kit-preflight: export KIT_MAKE := $(MAKE)
+kit-verbs: ; @$(if $(KIT_JOBS)$(KIT_VERBS),:,python3 scripts/kit/check-verbs.py)
+kit-preflight: kit-verbs ; @$(if $(KIT_PREFLIGHT),:,python3 scripts/kit/preflight.py)
 check check-full $(if $(wildcard mk/kit-docker.mk),check-docker): kit-verbs
 ifneq ($(filter check check-full check-docker sweep,$(MAKECMDGOALS)),)
-$(filter-out .WAIT,$(CHECK_EXTRA) $(CHECK_FULL) $(CHECK_DOCKER)): | kit-verbs
+$(filter-out .WAIT,$(CHECK_EXTRA) $(CHECK_FULL) $(CHECK_DOCKER)): | kit-preflight
 ifneq ($(if $(wildcard mk/kit-docker.mk),$(filter check-docker,$(MAKECMDGOALS))),)
 $(filter-out .WAIT,$(CHECK_EXTRA) $(CHECK_FULL)): | kit-docker-need
 $(filter-out .WAIT,$(CHECK_DOCKER)): | $(filter-out .WAIT kit-leak-gate,$(CHECK_EXTRA) $(CHECK_FULL))

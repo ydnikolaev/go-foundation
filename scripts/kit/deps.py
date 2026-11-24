@@ -143,6 +143,25 @@ def nuxt_prepare(data) -> str | None:
     return got.group(1) if got else None
 
 
+def pnpm_workspace(path: str) -> bool:
+    """True when a pnpm-workspace.yaml has a non-empty top-level `packages:` list. pnpm 10 and later also keep plain settings there
+    (allowBuilds, packageExtensions, virtual store options), so the file alone is no workspace. Text only, no yaml parser: `packages:`
+    at column 0 followed by a `- item` line, or an inline `[..]` with an item."""
+    lines = read(path).decode("utf-8", "replace").splitlines()
+    for at, line in enumerate(lines):
+        match = re.match(r"packages\s*:(.*)$", line)
+        if not match:
+            continue
+        inline = match.group(1).split(" #")[0].strip()
+        if inline:
+            return inline.startswith("[") and bool(inline.strip("[]").strip())
+        for rest in lines[at + 1:]:
+            if not rest.strip() or rest.lstrip().startswith("#"):
+                continue
+            return bool(re.match(r"\s*-\s+[^\s#]", rest))
+    return False
+
+
 def ancestors(folder: str, top: str) -> list[str]:
     """`folder` and each dir above it up to `top` (real paths)."""
     out, here = [], os.path.realpath(folder)
@@ -213,7 +232,7 @@ def local(folder: str, top: str | None = None) -> list[tuple[str, str]]:
         data = package(os.path.join(here, "package.json"))
         if data is not None and data.get("workspaces"):
             found.append((os.path.join(here, "package.json"), "workspace"))
-        if os.path.isfile(os.path.join(here, "pnpm-workspace.yaml")):
+        if pnpm_workspace(os.path.join(here, "pnpm-workspace.yaml")):
             found.append((os.path.join(here, "pnpm-workspace.yaml"), "workspace"))
     path = os.path.join(folder, "package.json")
     data = package(path)

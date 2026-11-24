@@ -5,8 +5,10 @@
 Map (first match wins): config/check-map, config/check-map.d/*.map, .devkit/check-map.d/*.map; a module check
 (config/modules.ini) adds its deps, [shared] and the registry files to its inputs; `@every <goal>...` names goals whose inputs
 are the whole tree, `@goal <target> <glob>...` a full-tier goal whose inputs are the tracked paths its globs match (the light tier
-leaves it for check-full; a glob that matches none is exit 3), `@units <target> <adapter>` a target scripts/kit/check-units.py tiers unit by unit. A target runs iff
-`green(digest(name, inputs), tier)` has no answer; rows go to <git common dir>/kit/runs.jsonl, every worktree's store. The digest
+leaves it for check-full; a glob that matches none is exit 3), `@units <target> <adapter>` a target scripts/kit/check-units.py tiers unit by unit,
+`@static <target>...` targets of the static class (a name ending -lint, -types, -vet, -fmt or -format is one already). A target runs iff
+`green(digest(name, inputs), tier)` has no answer; rows go to <git common dir>/kit/runs.jsonl, every worktree's store, read line
+by line (a `reads:` or `tree:` row of tests/run.py to its record beside it, kit/reads/ or kit/tree-rows/: S8). The digest
 is of `digest_parts`: name, kit tag (the managed kit files' content, not the devkit version), tools (uv, python, go, node), map text, the Go test tags (FB-1217) and the values of
 KIT_GO_TEST_FLAGS and KIT_GO_TEST_RUNNER (FB-1303) with the repo root as `<root>`, and the inputs; a target row carries the
 parts and `miss` names the one that moved. A green row FRESH_S (24 h) old answers nothing; a full ask reuses no `@units` target whose stack's measure is not of this tree (FB-1212). The tier
@@ -16,9 +18,11 @@ skips one that rows name but an earlier row hides (one `skipped` line names the 
 Clocks KIT_LIGHT_S (900) and KIT_FULL_S (3600) are hang guards: they kill, go red and name the slowest three (a loaded host
 must not trip them).
 Targets run at once up to make's jobserver (a client: one in kit-select's slot, a fifo token per further one), each printed
-as one block when it ends; `n` in MAKEFLAGS runs nothing. The light and unclassed classes run every target past a red; the
-heavy class starts only when they all ended green, one at a time, and stops at its first red; a red run ends on `red <n>:
-<target> (exit <c>), ...`. SIGTERM or SIGINT kills every running target and exits 143 or 130. `--explain <path>...` prints each path's map line (or its module), targets
+as one block when it ends; `n` in MAKEFLAGS runs nothing. A red coverage-config (the floors files) starts no target. The
+static class runs before every test target (FB-1376): a static red starts none (`stopped before tests <names>: static red
+<name>`). In the light tier nothing starts after a red (`stopped after red <name>: not started <names>`); full and sweep run
+the static, light and unclassed classes past a red. The heavy class starts only when they all ended green, one at a time,
+and stops at its first red; a red run ends on `red <n>: <target> (exit <c>), ...`. SIGTERM or SIGINT kills every running target and exits 143 or 130. `--explain <path>...` prints each path's map line (or its module), targets
 and `hit` or `runs`, runs nothing (exit 1 for a path with no row and no module check).
 The run row (no `target`) carries `"scope": "units"` (FB-1323): its `exit` is of the targets kit-select ran, not of `make check`, whose
 CHECK_EXTRA gates run beside it and write no row; no reader takes the row as make check's verdict (a row with no `scope` is the same).
@@ -53,12 +57,16 @@ REGISTRY_FILES = ("config/modules.ini", "scripts/kit/modules.py")
 KIT_PATH = re.compile(r"scripts/kit/|\.devkit/|mk/kit-[^/]*\.mk\Z")  # the managed files the `tag` part keys by content (REQ-7)
 REFUSE_FULL = "KIT_TIER=full is set by check-full and check-docker only; run one of them as the make goal"
 FRESH_S = 86400  # a green row this old or older answers nothing: each unit runs at least once a day (D-023)
-KEEP_DAYS = 14  # the first append of a day drops rows and logs older than this
+KEEP_DAYS = 14  # the first append of a day drops rows, records and logs older than this
+READS, TREE_KIND, TEST_KIND = "reads:", "tree:", "test:"  # tests/run.py's row kinds: a small file's reads, a medium file's, a test's
+KEPT = {READS: "reads", TREE_KIND: "tree-rows"}  # S8: kinds kept as records under kit/<dir>/, never as store lines
+SHAPE = "runs.v2"  # S8: the marker beside the store: its KEPT rows were moved out (`compact`)
 GRACE = 7  # seconds between SIGTERM and SIGKILL of a killed target: core/run.py HOLD_GRACE (no devkit import)
 CLOCKS = {"light": ("KIT_LIGHT_S", 900.0), "full": ("KIT_FULL_S", 3600.0), "sweep": ("KIT_FULL_S", 3600.0)}
 TARGET_ENV = ("KIT_CHECK_PATHS", "KIT_CHECK_MODULES", "KIT_COVER_BASE")
 LIGHT_BUDGET_S = 180  # a light run over this is reported, never refused
-CLASS_ORDER = ("light", "unclassed", "heavy")  # the run order of a tier; the tier itself is units.tier_of
+CLASS_ORDER = ("static", "light", "unclassed", "heavy")  # the run order of a tier; the tier itself is units.tier_of
+STATIC_SUFFIXES = ("-lint", "-types", "-vet", "-fmt", "-format")  # FB-1376: a target so named is static, as `@static` names one
 TOOLS = "uv --version; uv run --no-project --no-python-downloads -q python --version; python3 --version; go version; node --version"
 
 # --- vendored from lib/devkit/checks/makefile_wired.py: edit there ---
@@ -183,6 +191,22 @@ def read_goals(path: Path, root: Path) -> list[tuple[str, str, list[str]]]:
         out.append((f"{name}:{number}", words[1], words[2:]))
     return out
 
+def read_statics(path: Path, root: Path) -> list[str]:
+    """The targets of a map file's `@static <target>...` lines; a line with no target or a flag for one is malformed (exit 2)."""
+    name, out = map_name(path, root), []
+    for number, raw in enumerate(read(path).splitlines(), 1):
+        words = raw.split("#", 1)[0].split()
+        if words[:1] != ["@static"]:
+            continue
+        if len(words) < 2 or any(word.startswith("-") or "=" in word for word in words[1:]):
+            raise Stop(2, f"{TAG} {name}:{number}: malformed line {' '.join(words)!r}: want `@static <target>...`")
+        out += words[1:]
+    return out
+
+def is_static(name: str, named=()) -> bool:
+    """FB-1376: the static class, run before every test target: a name ending one of STATIC_SUFFIXES, or one `@static` names."""
+    return name in named or name.endswith(STATIC_SUFFIXES)
+
 def read_map(path: Path, root: Path) -> list[Row]:
     name = map_name(path, root)
     try:
@@ -304,7 +328,7 @@ class Tree:
     """The work tree read once: `files` {path: index blob, or `git hash-object` when dirty or untracked}, sorted `paths`,
     `untracked`, `clean` (tracked files match the index), `common` (git common dir), the kit `tag` (the sorted `path\\0blob` pairs
     of the files under scripts/kit/, .devkit/ and mk/kit-*.mk, a dirty or untracked one by its content: an update of the kit that
-    changes none of them leaves it equal), the `maps`, their text, `sets`, `every` and `goals`."""
+    changes none of them leaves it equal), the `maps`, their text, `sets`, `every`, `goals` and `static`."""
     def __init__(self, root: Path, maps: list[Path]) -> None:
         self.root, self.files = root, {}
         for item in nul_list("ls-files", "-s", "-z"):
@@ -324,6 +348,7 @@ class Tree:
         self.maps, self.map_text = maps, "".join(read(path) for path in maps)
         self.sets, self.every = units().directives([read(path) for path in maps])  # `@units` targets, `@every` goals
         self.goals = [line for path in maps for line in read_goals(path, root)]  # `@goal` lines: (where, target, globs)
+        self.static = {name for path in maps for name in read_statics(path, root)}  # `@static` targets (FB-1376)
 
     def under(self, paths) -> list[str]:
         """The files `paths` name: each a file, or a directory (every file under it; `.` or empty is the whole tree)."""
@@ -338,8 +363,9 @@ _ROWS: list[dict] | None = None  # the store as read once by this process
 
 def reset() -> None:
     """Forget the tree and the store read so far (a caller that changed either)."""
-    global _TREE, _ROWS
+    global _TREE, _ROWS, _SHAPED
     _TREE = _ROWS = None
+    _SHAPED = False
 
 def tree(root: Path | None = None, maps: list[Path] | None = None) -> Tree:
     global _TREE
@@ -376,8 +402,11 @@ def utc_now() -> datetime.datetime:
     return datetime.datetime.now(datetime.timezone.utc)
 
 def when(row) -> datetime.datetime | None:
+    """A row's `ts` as an aware time, None when it has none; a trailing `Z` (tests/run.py writes one) is UTC on every
+    python3 this script runs on (fromisoformat takes it from 3.11 only)."""
     try:
-        at = datetime.datetime.fromisoformat(str(row.get("ts")))
+        text = str(row.get("ts"))
+        at = datetime.datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith("Z") else text)
     except (ValueError, AttributeError):
         return None
     return at if at.tzinfo else at.replace(tzinfo=datetime.timezone.utc)
@@ -395,10 +424,56 @@ def parsed(text: str) -> list[dict]:
             continue
     return [row for row in out if isinstance(row, dict)]
 
+def streamed(path: Path):
+    """The JSON object lines of the file at `path`, one at a time with its raw line (never the whole file read at once);
+    any other line is skipped, a missing file is none."""
+    for raw in raw_lines(path):
+        try:
+            row = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(row, dict):
+            yield row, raw
+
+def kept_kind(target: object) -> str | None:
+    """The KEPT kind of a row's target (`reads:`, `tree:`), else None."""
+    return next((kind for kind in KEPT if isinstance(target, str) and target.startswith(kind)), None)
+
+def kept_path(target: str) -> Path | None:
+    """Where the record of a KEPT target lives: `<git common dir>/kit/<dir>/<file, `/` as `__`>.json`."""
+    kind = kept_kind(target)
+    return store().parent / KEPT[kind] / (target[len(kind):].replace("/", "__") + ".json") if kind and store() else None
+
+def load_json(path: Path | None):
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return json.load(handle)
+    except (OSError, TypeError, ValueError):
+        return None
+
+def kept_of(target: str) -> dict | None:
+    """The record of a KEPT target (S8): of `reads:<file>` its newest row, of `tree:<file>` {digest: its newest row}."""
+    migrate()
+    data = load_json(kept_path(target))
+    return data if isinstance(data, dict) else None
+
+def kept_rows(kind: str) -> list[dict]:
+    """Every record of `kind` as rows, by file name: a `reads:` record is its row, a `tree:` record each of its rows."""
+    migrate()
+    path, out = store(), []
+    for file in sorted((path.parent / KEPT[kind]).glob("*.json")) if path else []:
+        data = load_json(file)
+        rows_ = [data] if kind == READS else list(data.values()) if isinstance(data, dict) else []
+        out += [row for row in rows_ if isinstance(row, dict)]
+    return out
+
 def rows() -> list[dict]:
-    """The store's rows, oldest first, as this process first read them (its own appends are not read back)."""
+    """The store's rows, oldest first, as this process first read them (its own appends are not read back), streamed line
+    by line; a KEPT row an older writer appended is not one of them (its record is, `kept_of`)."""
     global _ROWS
-    _ROWS = _ROWS if _ROWS is not None else parsed(read(store())) if store() else []
+    if _ROWS is None:
+        migrate()
+        _ROWS = [row for row, _raw in streamed(store()) if not kept_kind(row.get("target"))] if store() else []
     return _ROWS
 
 def green(digest: str, tier: str = "light") -> dict | None:
@@ -435,7 +510,8 @@ def miss(name: str, parts: dict[str, str], tier: str = "light") -> str:
     return "+".join(sorted(part for part in parts if row["parts"].get(part) != parts[part]))
 
 def append(row: dict) -> None:
-    """Append one row under the flock; the first append of a day prunes first. A failure is one `warn:` line."""
+    """Append one row under the flock: a KEPT row goes to its record (`keep`), any other is a store line; the first append of
+    a day, or the first to a store of the old shape, compacts first (`prune`). A failure is one `warn:` line."""
     path = store()
     if path is None:
         return
@@ -444,24 +520,117 @@ def append(row: dict) -> None:
         with open(path.parent / "runs.jsonl.lock", "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)  # released when the lock file closes
             prune(path)
+            if kept_kind(row.get("target")):
+                keep([row])
+                return
             with open(path, "a", encoding="utf-8") as out:
                 out.write(json.dumps(row, separators=(",", ":")) + "\n")
     except OSError as exc:
         say(f"warn: run row not written: {exc}", err=True)
 
-def prune(path: Path) -> None:
-    """When the store was last written before today (UTC): drop its rows and logs over KEEP_DAYS old."""
-    now = utc_now()
-    if not path.is_file() or datetime.datetime.fromtimestamp(path.stat().st_mtime, now.tzinfo).date() >= now.date():
+_SHAPED = False  # this process saw the store's SHAPE marker, or made it
+
+def migrate() -> None:
+    """S8, on the first read of a process: a store with no SHAPE marker (an older kit wrote it) is compacted under the flock
+    before it is read. A failure is one `warn:` line; the store is then read as it is."""
+    global _SHAPED
+    path = store()
+    if _SHAPED or path is None:
         return
-    cutoff = now - datetime.timedelta(days=KEEP_DAYS)
-    kept = [json.dumps(row, separators=(",", ":")) + "\n" for row in parsed(read(path)) if (when(row) or cutoff) > cutoff]
-    scratch = path.with_name(f"runs.jsonl.{os.getpid()}.tmp")
-    scratch.write_text("".join(kept), encoding="utf-8")
-    os.replace(scratch, path)  # readers take no lock: they see the old file or the new one
-    for log in (path.parent / "logs").glob("*.log"):
-        if log.stat().st_mtime < cutoff.timestamp():
-            log.unlink()
+    _SHAPED = True
+    if (path.parent / SHAPE).is_file() or not path.is_file():
+        return
+    try:
+        with open(path.parent / "runs.jsonl.lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            prune(path)
+    except OSError as exc:
+        say(f"warn: run store not compacted: {exc}", err=True)
+
+def prune(path: Path) -> None:
+    """Under the flock: `compact` a store of the old shape (no SHAPE marker) or one last written before today (UTC)."""
+    now, marker = utc_now(), path.parent / SHAPE
+    if marker.is_file() and (not path.is_file() or
+                             datetime.datetime.fromtimestamp(path.stat().st_mtime, now.tzinfo).date() >= now.date()):
+        return
+    compact(path, now)
+    marker.touch()
+
+def raw_lines(path: Path):
+    try:
+        handle = open(path, "rb")
+    except OSError:
+        return
+    with handle:
+        yield from handle
+
+def compact(path: Path, now: datetime.datetime) -> None:
+    """S8, under the flock, two streamed passes: move each KEPT row to its record (`keep`) and rewrite the store without
+    them, without a row over KEEP_DAYS old (or with no `ts`) and without a `test:` row FRESH_S old or older (`green` answers
+    nothing from it) unless its target has a `flaky` row (the ledger reads that target's rows); then drop the logs and
+    records over KEEP_DAYS old. Readers take no lock: they see the old store or the new one."""
+    cutoff, fresh = now - datetime.timedelta(days=KEEP_DAYS), now - datetime.timedelta(seconds=FRESH_S)
+    flaky = set()
+    for raw in raw_lines(path):  # the first pass parses only a line that names `flaky`
+        if b'"flaky"' in raw:
+            try:
+                row = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(row, dict) and row.get("flaky") and str(row.get("target", "")).startswith(TEST_KIND):
+                flaky.add(row["target"])
+    newest: dict = {}  # a reads: row per file, a tree: row per (file, digest): the rest of their rows are dropped
+    if path.is_file():
+        scratch = path.with_name(f"runs.jsonl.{os.getpid()}.tmp")
+        with open(scratch, "wb") as out:
+            for row, raw in streamed(path):
+                at, target = when(row), row.get("target")
+                if at is None or at <= cutoff:
+                    continue
+                if kind := kept_kind(target):
+                    key = target if kind == READS else (target, str(row.get("digest")))
+                    if not newer(newest.get(key), row):
+                        newest[key] = row
+                    continue
+                if str(target).startswith(TEST_KIND) and target not in flaky and at <= fresh:
+                    continue
+                out.write(raw if raw.endswith(b"\n") else raw + b"\n")
+        keep(list(newest.values()))  # the records first: a crash before the rename leaves the rows to move again
+        os.replace(scratch, path)
+    for folder, pattern in (("logs", "*.log"), *((name, "*.json") for name in KEPT.values())):
+        for item in (path.parent / folder).glob(pattern):
+            if item.stat().st_mtime < cutoff.timestamp():
+                item.unlink()
+
+def newer(have: dict | None, row: dict) -> bool:
+    """`have` is a row of a later `ts` than `row`: it stays (a row of the same `ts` gives way to the later written)."""
+    dawn = datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
+    return isinstance(have, dict) and (when(have) or dawn) > (when(row) or dawn)
+
+def keep(found: list[dict]) -> None:
+    """Under the flock: write KEPT rows into their records, each whole or not at all (tmp + rename). A `reads:` row is its
+    file's record unless the record is newer; a `tree:` row is the newest of its digest in its file's record, whose rows
+    over KEEP_DAYS old it drops."""
+    cutoff, out = utc_now() - datetime.timedelta(days=KEEP_DAYS), {}
+    for row in found:
+        path = kept_path(row["target"])
+        if kept_kind(row["target"]) == READS:
+            if not newer(out[path] if path in out else load_json(path), row):
+                out[path] = row
+            continue
+        record = out.get(path)
+        if record is None:
+            loaded = load_json(path)
+            record = loaded if isinstance(loaded, dict) else {}
+        digest = str(row.get("digest"))
+        if not newer(record.get(digest), row):
+            record[digest] = row
+        out[path] = {d: r for d, r in record.items() if isinstance(r, dict) and (when(r) or cutoff) > cutoff}
+    for path, data in out.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        scratch = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        scratch.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
+        os.replace(scratch, path)
 
 def base_tree(target: str | None = None) -> str | None:
     """The tree of the run that holds the newest green row (of `target`; None: of any run), when git still has it. A run row
@@ -629,14 +798,18 @@ def make_cmd() -> list[str]:
 def run_all(targets: dict[str, Target], todo: dict[str, str], tier: str, run: str, began: float, classes, cover: int = 0,
             parts: dict[str, dict] | None = None) -> tuple:
     """Run `todo` {target: digest} under the tier's clock and make's jobserver, a target row each: (ran, red, killed, spent).
-    Light and unclassed start in that order as slots free and run past a red; heavy starts when they all ended green, one at
-    a time, and stops at its first red; `@units` sets never overlap. Light: docker is unreachable. A red `cover` (coverage-config) opens the red list.
-    `parts` {target: digest_parts} go into each target's row."""
+    A red `cover` (coverage-config) opens the red list and starts no target. Static starts first and every static ended green
+    before light and unclassed start, in that order as slots free; heavy starts when they all ended green, one at a time, and
+    stops at its first red; `@units` sets never overlap. Light: nothing starts after a red and docker is unreachable; full and
+    sweep run static, light and unclassed past a red. `parts` {target: digest_parts} go into each target's row."""
     key, limit = clock(tier)
-    deadline, sets = began + limit, tree().sets
+    deadline, sets, named = began + limit, tree().sets, tree().static
+
+    def class_of(name: str) -> str:
+        return "static" if is_static(name, named) else target_class(name, *classes)
     groups: dict[str, list[str]] = {name: [] for name in CLASS_ORDER}
     for name in todo:
-        groups[target_class(name, *classes)].append(name)
+        groups[class_of(name)].append(name)
     if re.search(r"(?:^|\s)--shuffle=reverse(?:\s|$)", os.environ.get("MAKEFLAGS", "")):
         for names in groups.values():
             names.reverse()
@@ -645,7 +818,7 @@ def run_all(targets: dict[str, Target], todo: dict[str, str], tier: str, run: st
     logs.mkdir(parents=True, exist_ok=True)
     ran, spent, wentred, killed, late = [], {}, {name: [] for name in CLASS_ORDER}, [], []
     red, exits = (["coverage-config"], {"coverage-config": cover}) if cover else ([], {})
-    pending, heavy = groups["light"] + groups["unclassed"], list(groups["heavy"])
+    statics, pending, heavy = list(groups["static"]), groups["light"] + groups["unclassed"], list(groups["heavy"])
     running: dict[str, threading.Thread] = {}
     ended: queue.Queue = queue.Queue()
     stop, caught, jobs = threading.Event(), [], Jobs(os.environ.get("MAKEFLAGS", ""))
@@ -696,22 +869,30 @@ def run_all(targets: dict[str, Target], todo: dict[str, str], tier: str, run: st
             killed.append(name)
             red.append(name)
         elif code != 0:
-            klass = target_class(name, *classes)
+            klass = class_of(name)
             red.append(name)
             wentred[klass].append(name)
             say(f"{TAG} red {name} (exit {code})", err=True)
             if klass == "heavy" and heavy:
                 say(f"{TAG} stopped before heavy {' '.join(heavy)}: heavy red {name}", err=True)
 
+    def free(names: list[str]) -> str | None:
+        return next((n for n in names if n not in sets or not any(other in sets for other in running)), None)
+
     def ready() -> str | None:
-        if stop.is_set():
+        if stop.is_set() or cover or (tier == "light" and red):  # FB-1376: the floors red starts nothing, a light red nothing more
             return None
-        name = next((n for n in pending if n not in sets or not any(other in sets for other in running)), None)
-        if name is None and not (pending or running or wentred["light"] or wentred["unclassed"] or wentred["heavy"]):
-            name = heavy[0] if heavy else None
+        if statics:
+            name = free(statics)
+        elif wentred["static"] or any(n in running for n in groups["static"]):  # every test target waits on a green static class
+            name = None
+        else:
+            name = free(pending)
+            if name is None and not (pending or running or any(wentred.values())):
+                name = heavy[0] if heavy else None
         if name is not None and CLOCK() >= deadline:  # the clock ran out before it started: not killed, and red
             stop.set()
-            late.extend(pending + heavy)
+            late.extend(statics + pending + heavy)
             red.extend(late)
             return None
         return name
@@ -741,7 +922,7 @@ def run_all(targets: dict[str, Target], todo: dict[str, str], tier: str, run: st
                 except queue.Empty:
                     pass
                 continue
-            (heavy if name in heavy else pending).remove(name)
+            next(names for names in (statics, pending, heavy) if name in names).remove(name)
             begin(name, token)
     finally:
         if running:
@@ -760,8 +941,15 @@ def run_all(targets: dict[str, Target], todo: dict[str, str], tier: str, run: st
         slow = ", ".join(f"{n} {s:g} s" for n, s in sorted(spent.items(), key=lambda item: -item[1])[:3])
         parts = [f"killed {' '.join(killed)}" if killed else "", f"not started {' '.join(late)}" if late else "", f"slowest {slow}" if slow else ""]
         say(f"{TAG} clock {key}={limit:g} s ran out: " + "; ".join(p for p in parts if p), err=True)
-    elif heavy and (wentred["light"] or wentred["unclassed"]):  # a light or unclassed red: the heavy targets do not start (FB-889)
-        say(f"{TAG} stopped before heavy {' '.join(heavy)}: " + ", ".join(f"{k} red {' '.join(wentred[k])}" for k in CLASS_ORDER if wentred[k]), err=True)
+    else:
+        held = pending + heavy if wentred["static"] else []  # FB-1376: a static red starts no test target
+        if held:
+            say(f"{TAG} stopped before tests {' '.join(held)}: static red {' '.join(wentred['static'])}", err=True)
+        rest = [n for n in statics + pending + heavy if n not in held]
+        if red and rest and (tier == "light" or cover):  # the light tier (or a floors red) starts nothing after a red
+            say(f"{TAG} stopped after red {red[0]}: not started {' '.join(rest)}", err=True)
+        elif heavy and not held and (wentred["light"] or wentred["unclassed"]):  # a light or unclassed red holds heavy (FB-889)
+            say(f"{TAG} stopped before heavy {' '.join(heavy)}: " + ", ".join(f"{k} red {' '.join(wentred[k])}" for k in CLASS_ORDER if wentred[k]), err=True)
     if red:  # every red run ends on one line of every red target in the order they ended (FB-1142, FB-1187)
         mark = {n: "not started" if n in late else "killed" if exits[n] is None else f"exit {exits[n]}" for n in red}
         say(f"{TAG} red {len(red)}: " + ", ".join(f"{n} ({mark[n]})" for n in red), err=True)

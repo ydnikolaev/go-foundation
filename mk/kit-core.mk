@@ -1,6 +1,7 @@
 # managed by devkit — do not edit; fix upstream in ~/Developer/projects/devkit
-# Core gate: the devkit-managed files are intact. `copier update` exits 0 even when a same-line local edit of a
-# managed file leaves inline conflict markers behind; this gate keeps such a file from being committed green.
+# Core gate: the live workaround markers are listed. `copier update` exits 0 even when a same-line local edit of a
+# managed file leaves inline conflict markers behind: preflight's git.conflict row (.devkit/preflight.d/core.ini) stops every
+# entry on such a file before any target starts (#once-per-gate), so kit-check no longer scans for them.
 
 # No `$(shell)` at parse time (make 4.4 expands every exported command-line variable for each one): the file list is
 # found in the recipe.
@@ -11,10 +12,8 @@ CHECK_EXTRA += kit-workflows
 
 .PHONY: kit-check kit-harness kit-commands kit-workflows
 
-kit-check: ## devkit-managed files carry no conflict markers; live workaround markers are listed
-	@bad=$$(grep -lE '^(<<<<<<<|>>>>>>>)( |$$)' $(wildcard mk/kit-*.mk) $(wildcard .claude/rules/kit-*.md) $$(find scripts/kit .devkit -type f 2>/dev/null) /dev/null 2>/dev/null); \
-	if [ -n "$$bad" ]; then echo "kit-check: conflict markers in managed files:" >&2; echo "$$bad" >&2; exit 1; fi; \
-	if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then echo "kit-check: ok (workaround scan skipped: no git work tree)"; exit 0; fi; \
+kit-check: ## live workaround markers are listed (conflict markers: preflight's git.conflict row)
+	@if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then echo "kit-check: ok (workaround scan skipped: no git work tree)"; exit 0; fi; \
 	git grep -I -n -o -E '^[[:blank:]]*(#|//|/\*|\*|--|;|<!--)[[:blank:]]*devkit-workaroun[d]: FB-[0-9]+' 2>/dev/null | sed 's/^\(.*\):\([0-9][0-9]*\):[^:]*: \(FB-[0-9]*\)$$/\3 \1:\2/' | \
 	awk '{ id = $$1; n++; if (!(id in seen)) { seen[id] = 1; order[++k] = id } } \
 	END { if (n) { s = ""; for (i = 1; i <= k; i++) s = s (i > 1 ? " " : "") order[i]; printf "kit-check: ok (%d live workaround(s): %s)\n", n, s } else print "kit-check: ok" }'
