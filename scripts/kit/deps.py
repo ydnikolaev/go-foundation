@@ -6,7 +6,7 @@
     deps.py key <dir>                     the 16-hex key of the dir (lockfile, package.json, node -v, platform)
     deps.py local <dir>                   0 when a shared node_modules keeps every read inside the checkout, else 1
     deps.py writers <dir>                 0 when nothing a gate runs writes inside node_modules, else 1
-    deps.py sweep                         remove the key trees no worktree links
+    deps.py sweep                         remove the key trees unused for KEEP_S, then the least recently used over CAP_BYTES
 
 An install dir is a dir with a `package-lock.json` (else a `pnpm-lock.yaml`). Its key is sha256 over the lockfile bytes, the
 `package.json` bytes, `node -v` and `sys.platform` + machine. A real `node_modules` whose `.kit-deps-key` equals the key is `reused`.
@@ -19,7 +19,10 @@ the lockfile's local entries, lifecycle scripts, .npmrc; a file: tarball the loc
 it) and `writers` (a vite, vitest or astro package with no `cacheDir` outside node_modules, a nuxt package whose nuxt.config leaves vite's
 `cacheDir` or the `buildDir` there, a `tsBuildInfoFile` under node_modules). A postinstall made only of `nuxt prepare` (`nuxi prepare`)
 writes the project's buildDir, not node_modules: the dir links, the key build drops it, and the lane runs it after the link with
-JITI_FS_CACHE=false. A per-run scratch dir (vite's `.vite-temp`) is not a write to a key tree. Rows go to <git common dir>/kit/runs.jsonl under its flock;
+JITI_FS_CACHE=false. A per-run scratch dir (vite's `.vite-temp`) is not a write to a key tree. A key tree outlives the lanes that link it:
+each build, link and reuse through a link touches `<key>/.used`; `sweep` removes a tree unused for KEEP_S (7 days), then, while the
+trees pass CAP_BYTES (sizes measured once into `<key>/.size`), the least recently used first, never one a worktree links now (an
+`os.readlink` of each worktree's install dirs) and never because no worktree links it. Rows go to <git common dir>/kit/runs.jsonl under its flock;
 stderr says `kit deps: <dir> <outcome> <key>`. Stdlib only, python3 >= 3.9, POSIX."""
 from __future__ import annotations
 
@@ -58,6 +61,10 @@ NUXT_KNOBS = ("cacheDir", "buildDir")
 TARBALLS = (".tgz", ".tar.gz")
 INSTALL_TIMEOUT = 900
 LOCAL_MARKER_DAYS = 14
+KEEP_S = 7 * 86400  # a key tree lives while some checkout used it within this long, linked or not
+CAP_BYTES = 10 * 2**30  # the key trees of one repo together; over it the least recently used go first
+USED = ".used"  # <key>/.used: its mtime is the tree's last use (built, linked, or reused through a link)
+SIZE = ".size"  # <key>/.size: the tree's bytes on disk, measured once
 KEY_RE = re.compile(r"[0-9a-f]{16}\Z")
 
 
@@ -75,8 +82,8 @@ def git(*args: str, cwd: str | None = None) -> str:
 class Repo:
     """The checkout of the working directory: its top, its git common dir (every worktree's), and whether it is a linked worktree."""
 
-    def __init__(self) -> None:
-        self.top = os.path.realpath(git("rev-parse", "--show-toplevel"))
+    def __init__(self, cwd: str | None = None) -> None:
+        self.top = os.path.realpath(git("rev-parse", "--show-toplevel", cwd=cwd))
         self.common = os.path.realpath(os.path.join(self.top, git("rev-parse", "--git-common-dir", cwd=self.top)))
         self.linked = os.path.realpath(git("rev-parse", "--absolute-git-dir", cwd=self.top)) != self.common
         self.root = os.path.join(self.common, "kit", "deps")  # the key trees, their locks and markers
@@ -356,6 +363,45 @@ def remove_tree(path: str) -> None:
         shutil.rmtree(path, ignore_errors=True)
 
 
+def touch(repo: Repo, k: str) -> None:
+    """Mark the key tree of `k` used now: the mtime of `<key>/.used`, the clock `sweep` reads."""
+    path = os.path.join(repo.tree(k), USED)
+    with open(path, "a", encoding="utf-8"):
+        pass
+    os.utime(path, None)
+
+
+def last_use(repo: Repo, k: str) -> float:
+    """The mtime of `<key>/.used`, else of the tree itself (a tree built before the stamp existed)."""
+    for path in (os.path.join(repo.tree(k), USED), repo.tree(k)):
+        try:
+            return os.lstat(path).st_mtime
+        except OSError:
+            continue
+    return 0.0
+
+
+def size_of(repo: Repo, k: str) -> int:
+    """The bytes on disk of the key tree of `k`, read from `<key>/.size`; walked (links never followed) and written there when absent."""
+    path = os.path.join(repo.tree(k), SIZE)
+    text = read(path).decode("utf-8", "replace").strip()
+    if text.isdigit():
+        return int(text)
+    total = 0
+    for here, dirs, files in os.walk(repo.tree(k)):
+        for entry in dirs + files:
+            try:
+                total += os.lstat(os.path.join(here, entry)).st_blocks * 512
+            except OSError:
+                continue
+    try:
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(f"{total}\n")
+    except OSError:
+        pass  # measured again next time
+    return total
+
+
 def build(repo: Repo, folder: str, label: str, k: str, name: str, tag: str) -> str | None:
     """Build the key tree of `k` in place under the key's flock (the caller holds it): copy package.json (less a `nuxt prepare`
     postinstall) and the lockfile, install with the tree as cwd, scan for an outward link, stamp last. None when stamped; else the
@@ -389,6 +435,7 @@ def build(repo: Repo, folder: str, label: str, k: str, name: str, tag: str) -> s
     os.makedirs(repo.nm(k), exist_ok=True)
     with open(os.path.join(repo.nm(k), STAMP), "w", encoding="utf-8") as handle:
         handle.write(k + "\n")
+    size_of(repo, k)
     return None
 
 
@@ -442,6 +489,7 @@ def settle(repo: Repo, folder: str, label: str, k: str, name: str, tag: str) -> 
             return {"outcome": "reused"}
     elif mode is not None:
         if os.readlink(modules) == repo.nm(k) and stamp_of(repo.nm(k)) == k and refusal(repo, folder, k) is None:
+            touch(repo, k)
             return {"outcome": "reused"}
         os.unlink(modules)  # the link only, never followed
         mode = None
@@ -453,6 +501,7 @@ def settle(repo: Repo, folder: str, label: str, k: str, name: str, tag: str) -> 
             bad = None if built else build(repo, folder, label, k, name, tag)
             if bad is None:
                 os.symlink(repo.nm(k), modules)
+                touch(repo, k)
                 prepare(folder, label, tag)
                 return {"outcome": "linked"} if built else {"outcome": "installed", "where": "key"}
             why = "local-scan"
@@ -515,54 +564,70 @@ def after(folders: list[str]) -> list[str]:
     return out
 
 
-def linked_keys(repo: Repo) -> set[str]:
-    """The keys some worktree's install dir links: an `os.readlink` of each `node_modules` beside a lockfile."""
+def linked_keys(repo: Repo, dirs: list[str]) -> set[str]:
+    """The keys some worktree links now: an `os.readlink` of `<worktree>/<dir>/node_modules` for each install dir in `dirs`; no git
+    runs inside any worktree."""
     keys = set()
     for line in git("worktree", "list", "--porcelain", cwd=repo.top).splitlines():
         if not line.startswith("worktree "):
             continue
         tree = line[len("worktree "):]
-        if not os.path.isdir(tree):
-            continue
-        listed = subprocess.run(["git", "ls-files", "-co", "--exclude-standard"], cwd=tree, stdout=subprocess.PIPE,
-                                stderr=subprocess.DEVNULL, text=True).stdout.splitlines()
-        for path in listed:
-            if os.path.basename(path) in LOCKS and "node_modules/" not in "/" + path:
-                try:
-                    target = os.readlink(os.path.join(tree, os.path.dirname(path), "node_modules"))
-                except OSError:
-                    continue
-                if os.path.realpath(os.path.dirname(os.path.dirname(target))) == os.path.realpath(repo.root):
-                    keys.add(os.path.basename(os.path.dirname(target)))
+        for folder in dirs:
+            try:
+                target = os.readlink(os.path.join(tree, folder, "node_modules"))
+            except OSError:
+                continue
+            if os.path.realpath(os.path.dirname(os.path.dirname(target))) == os.path.realpath(repo.root):
+                keys.add(os.path.basename(os.path.dirname(target)))
     return keys
 
 
-def sweep(repo: Repo | None = None) -> list[str]:
-    """Remove each `<key>/` that no worktree links or that has no stamp, and each `<key>.local` older than 14 days; a key whose flock is
-    held is kept. Only 16-hex names are touched; a link is never followed."""
+def sweep(repo: Repo | None = None, now: float | None = None, cap: int = CAP_BYTES) -> list[str]:
+    """Remove each `<key>/` that has no stamp or was unused for KEEP_S, then, while the kept trees pass `cap` bytes, the least recently
+    used first; a tree a worktree links now is never removed, nor one whose flock is held. Each `<key>.local` older than 14 days goes.
+    Only 16-hex names are touched; a link is never followed."""
     repo = repo or Repo()
+    now = time.time() if now is None else now
     if not os.path.isdir(repo.root):
         return []
-    linked, gone = linked_keys(repo), []
+    linked, gone, kept = linked_keys(repo, tracked(repo)), [], []
     for name in sorted(os.listdir(repo.root)):
         path = os.path.join(repo.root, name)
         if name.endswith(".local") and KEY_RE.match(name[:-len(".local")]) and os.path.isfile(path):
-            if time.time() - os.lstat(path).st_mtime > LOCAL_MARKER_DAYS * 86400:
+            if now - os.lstat(path).st_mtime > LOCAL_MARKER_DAYS * 86400:
                 os.unlink(path)
             continue
         if not KEY_RE.match(name) or not os.path.isdir(path) or os.path.islink(path):
             continue
-        with open(os.path.join(repo.root, name + ".lock"), "a") as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                continue  # a builder or a linker holds it: kept
-            if name in linked and stamp_of(repo.nm(name)) == name:
-                continue
-            shutil.rmtree(path, ignore_errors=True)
+        used = last_use(repo, name)
+        if stamp_of(repo.nm(name)) == name and (name in linked or now - used <= KEEP_S):
+            kept.append((used, name, size_of(repo, name)))
+            continue
+        if drop(repo, name, used):
             gone.append(name)
-            print(f"{TAG} swept {name}", file=sys.stderr, flush=True)
+    total = sum(size for _used, _name, size in kept)
+    for used, name, size in sorted(kept):
+        if total <= cap:
+            break
+        if name not in linked and drop(repo, name, used):
+            gone.append(name)
+            total -= size
     return gone
+
+
+def drop(repo: Repo, name: str, seen: float) -> bool:
+    """Remove the key tree `name` under its flock; False (kept) when a builder or a linker holds the flock, or when the tree was used
+    after `seen`, the last use the caller judged it by."""
+    with open(os.path.join(repo.root, name + ".lock"), "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return False
+        if last_use(repo, name) > seen:
+            return False
+        shutil.rmtree(repo.tree(name), ignore_errors=True)
+    print(f"{TAG} swept {name}", file=sys.stderr, flush=True)
+    return True
 
 
 def tracked(repo: Repo) -> list[str]:
