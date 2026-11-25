@@ -21,8 +21,7 @@ it) and `writers` (a vite, vitest or astro package with no `cacheDir` outside no
 writes the project's buildDir, not node_modules: the dir links, the key build drops it, and the lane runs it after the link with
 JITI_FS_CACHE=false. A per-run scratch dir (vite's `.vite-temp`) is not a write to a key tree. A key tree outlives the lanes that link it:
 each build, link and reuse through a link touches `<key>/.used`; `sweep` removes a tree unused for KEEP_S (7 days), then, while the
-trees pass CAP_BYTES (sizes measured once into `<key>/.size`), the least recently used first, never one a worktree links now (an
-`os.readlink` of each worktree's install dirs) and never because no worktree links it. Rows go to <git common dir>/kit/runs.jsonl under its flock;
+trees pass CAP_BYTES (sizes measured once into `<key>/.size`), the least recently used first; a key tree is kept by its last use alone. Rows go to <git common dir>/kit/runs.jsonl under its flock;
 stderr says `kit deps: <dir> <outcome> <key>`. Stdlib only, python3 >= 3.9, POSIX."""
 from __future__ import annotations
 
@@ -583,33 +582,15 @@ def after(folders: list[str]) -> list[str]:
     return out
 
 
-def linked_keys(repo: Repo, dirs: list[str]) -> set[str]:
-    """The keys some worktree links now: an `os.readlink` of `<worktree>/<dir>/node_modules` for each install dir in `dirs`; no git
-    runs inside any worktree."""
-    keys = set()
-    for line in git("worktree", "list", "--porcelain", cwd=repo.top).splitlines():
-        if not line.startswith("worktree "):
-            continue
-        tree = line[len("worktree "):]
-        for folder in dirs:
-            try:
-                target = os.readlink(os.path.join(tree, folder, "node_modules"))
-            except OSError:
-                continue
-            if os.path.realpath(os.path.dirname(os.path.dirname(target))) == os.path.realpath(repo.root):
-                keys.add(os.path.basename(os.path.dirname(target)))
-    return keys
-
-
 def sweep(repo: Repo | None = None, now: float | None = None, cap: int = CAP_BYTES) -> list[str]:
     """Remove each `<key>/` that has no stamp or was unused for KEEP_S, then, while the kept trees pass `cap` bytes, the least recently
-    used first; a tree a worktree links now is never removed, nor one whose flock is held. Each `<key>.local` older than 14 days goes.
+    used first; a tree whose flock is held is never removed. A key tree lives by its last use alone. Each `<key>.local` older than 14 days goes.
     Only 16-hex names are touched; a link is never followed."""
     repo = repo or Repo()
     now = time.time() if now is None else now
     if not os.path.isdir(repo.root):
         return []
-    linked, gone, kept = linked_keys(repo, tracked(repo)), [], []
+    gone, kept = [], []
     for name in sorted(os.listdir(repo.root)):
         path = os.path.join(repo.root, name)
         if name.endswith(".local") and KEY_RE.match(name[:-len(".local")]) and os.path.isfile(path):
@@ -619,7 +600,7 @@ def sweep(repo: Repo | None = None, now: float | None = None, cap: int = CAP_BYT
         if not KEY_RE.match(name) or not os.path.isdir(path) or os.path.islink(path):
             continue
         used = last_use(repo, name)
-        if stamp_of(repo.nm(name)) == name and (name in linked or now - used <= KEEP_S):
+        if stamp_of(repo.nm(name)) == name and now - used <= KEEP_S:
             kept.append((used, name, size_of(repo, name)))
             continue
         if drop(repo, name, used):
@@ -628,7 +609,7 @@ def sweep(repo: Repo | None = None, now: float | None = None, cap: int = CAP_BYT
     for used, name, size in sorted(kept):
         if total <= cap:
             break
-        if name not in linked and drop(repo, name, used):
+        if drop(repo, name, used):
             gone.append(name)
             total -= size
     return gone

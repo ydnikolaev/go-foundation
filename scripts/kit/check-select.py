@@ -11,7 +11,7 @@ leaves it for check-full; a glob that matches none is exit 3), `@units <target> 
 by line (a `reads:` or `tree:` row of tests/run.py to its record beside it, kit/reads/ or kit/tree-rows/: S8). The digest
 is of `digest_parts`: name, kit tag (the managed kit files' content, not the devkit version), tools (uv, python, go, node), map text, the Go test tags (FB-1217) and the values of
 KIT_GO_TEST_FLAGS and KIT_GO_TEST_RUNNER (FB-1303) with the repo root as `<root>`, and the inputs; a target row carries the
-parts and `miss` names the one that moved. A green row FRESH_S (24 h) old answers nothing; a full ask reuses no `@units` target whose stack's measure is not of this tree (FB-1212). The tier
+parts and `miss` names the one that moved. A green row answers at any age, a close included: it stays green until its digest changes (S13); a full ask reuses no `@units` target whose stack's measure is not of this tree (FB-1212). The tier
 is derived (check-units.py: needs, declared, never a price): light leaves the slow targets (needs or declared) for check-full, with
 docker unreachable, and reports a run over 180 s without refusing it; sweep is full with the store ignored; `--only` runs the named targets as check-full does,
 skips one that rows name but an earlier row hides (one `skipped` line names the pack and that row) and refuses one no row names.
@@ -56,9 +56,8 @@ FULL_GOALS = ("check-full", "check-docker")
 REGISTRY_FILES = ("config/modules.ini", "scripts/kit/modules.py")
 KIT_PATH = re.compile(r"scripts/kit/|\.devkit/|mk/kit-[^/]*\.mk\Z")  # the managed files the `tag` part keys by content (REQ-7)
 REFUSE_FULL = "KIT_TIER=full is set by check-full and check-docker only; run one of them as the make goal"
-FRESH_S = 86400  # a green row this old or older answers nothing: each unit runs at least once a day (D-023)
 KEEP_DAYS = 14  # the first append of a day drops rows, records and logs older than this
-READS, TREE_KIND, TEST_KIND = "reads:", "tree:", "test:"  # tests/run.py's row kinds: a small file's reads, a medium file's, a test's
+READS, TREE_KIND = "reads:", "tree:"  # tests/run.py's row kinds that are records: a small file's reads, a medium file's
 KEPT = {READS: "reads", TREE_KIND: "tree-rows"}  # S8: kinds kept as records under kit/<dir>/, never as store lines
 SHAPE = "runs.v2"  # S8: the marker beside the store: its KEPT rows were moved out (`compact`)
 GRACE = 7  # seconds between SIGTERM and SIGKILL of a killed target: core/run.py HOLD_GRACE (no devkit import)
@@ -477,8 +476,9 @@ def rows() -> list[dict]:
     return _ROWS
 
 def green(digest: str, tier: str = "light") -> dict | None:
-    """The newest target row of `digest` that proves `tier`, when green and under FRESH_S old, else None: a light row
-    answers a light ask only, a full row both, a row with no tier is light; a later red voids a green."""
+    """The newest target row of `digest` that proves `tier`, when green, whatever its age (S13: a green digest stays green until
+    its inputs change), else None: a light row answers a light ask only, a full row both, a row with no tier is light; a later
+    red voids a green."""
     for row in reversed(rows()):
         if row.get("digest") != digest:
             continue
@@ -486,23 +486,18 @@ def green(digest: str, tier: str = "light") -> dict | None:
             return None
         if tier != "light" and row.get("tier") != "full":
             continue
-        at = when(row)
-        return row if at is not None and utc_now() - at < datetime.timedelta(seconds=FRESH_S) else None
+        return row
     return None
 
 def miss(name: str, parts: dict[str, str], tier: str = "light") -> str:
-    """Why `name` has no answer, from the newest row whose `target` is `name`: `new` (no row), `red`, `age` (FRESH_S or older),
-    `tier` (a light row, a full ask), `unrecorded` (a row with no `parts`), else the names of the parts that moved, sorted
+    """Why `name` has no answer, from the newest row whose `target` is `name`: `new` (no row), `red`, `tier` (a light row, a full ask), `unrecorded` (a row with no `parts`), else the names of the parts that moved, sorted
     and joined by `+` (`inputs`, `env+tools`). The row's own verdict comes before its parts. "" when the row and `parts`
     agree: asked of a unit `green` gave none, that is a row `green` cannot see (another digest of the same parts)."""
     row = next((r for r in reversed(rows()) if r.get("target") == name), None)
     if row is None:
         return "new"
-    at = when(row)
     if row.get("exit") != 0:
         return "red"
-    if at is None or utc_now() - at >= datetime.timedelta(seconds=FRESH_S):
-        return "age"
     if tier != "light" and row.get("tier") != "full":
         return "tier"
     if not isinstance(row.get("parts"), dict):
@@ -565,20 +560,10 @@ def raw_lines(path: Path):
         yield from handle
 
 def compact(path: Path, now: datetime.datetime) -> None:
-    """S8, under the flock, two streamed passes: move each KEPT row to its record (`keep`) and rewrite the store without
-    them, without a row over KEEP_DAYS old (or with no `ts`) and without a `test:` row FRESH_S old or older (`green` answers
-    nothing from it) unless its target has a `flaky` row (the ledger reads that target's rows); then drop the logs and
-    records over KEEP_DAYS old. Readers take no lock: they see the old store or the new one."""
-    cutoff, fresh = now - datetime.timedelta(days=KEEP_DAYS), now - datetime.timedelta(seconds=FRESH_S)
-    flaky = set()
-    for raw in raw_lines(path):  # the first pass parses only a line that names `flaky`
-        if b'"flaky"' in raw:
-            try:
-                row = json.loads(raw)
-            except ValueError:
-                continue
-            if isinstance(row, dict) and row.get("flaky") and str(row.get("target", "")).startswith(TEST_KIND):
-                flaky.add(row["target"])
+    """S8, under the flock, one streamed pass: move each KEPT row to its record (`keep`) and rewrite the store without
+    them and without a row over KEEP_DAYS old (or with no `ts`): a green row answers at any age (S13), so none is dropped
+    sooner; then drop the logs and records over KEEP_DAYS old. Readers take no lock: they see the old store or the new one."""
+    cutoff = now - datetime.timedelta(days=KEEP_DAYS)
     newest: dict = {}  # a reads: row per file, a tree: row per (file, digest): the rest of their rows are dropped
     if path.is_file():
         scratch = path.with_name(f"runs.jsonl.{os.getpid()}.tmp")
@@ -591,8 +576,6 @@ def compact(path: Path, now: datetime.datetime) -> None:
                     key = target if kind == READS else (target, str(row.get("digest")))
                     if not newer(newest.get(key), row):
                         newest[key] = row
-                    continue
-                if str(target).startswith(TEST_KIND) and target not in flaky and at <= fresh:
                     continue
                 out.write(raw if raw.endswith(b"\n") else raw + b"\n")
         keep(list(newest.values()))  # the records first: a crash before the rename leaves the rows to move again

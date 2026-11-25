@@ -1,5 +1,8 @@
 # managed by devkit — do not edit; fix upstream in ~/Developer/projects/devkit
-# Go caches live in the MAIN checkout's .cache/ (self-ignoring), shared by every worktree: KIT_MAIN is the parent of
+# DK-176: the Go build and module caches are the host's, $(HOME)/.devkit/cache/go-build and go-mod, one pair for every repo and
+# worktree (Go's caches are content-addressed and safe for concurrent go commands), never inside a repo: a repo-local
+# build cache was 60% of a full run's in-repo file events and every checkout started it cold. The golangci-lint cache and
+# the Go temp dir stay per repo, in the MAIN checkout's .cache/ (self-ignoring): KIT_MAIN is the parent of
 # the git common dir, so a linked worktree resolves to the main checkout, not itself. `:=` on purpose, so
 # `make -p` prints the expanded paths. No `$(shell)` at parse time (make 4.4 would expand every exported command-line
 # variable for each one): a linked worktree's `.git` is a file `gitdir: <main>/.git/worktrees/<name>`, read with `$(file <)`,
@@ -13,8 +16,8 @@ KIT_GITLINK := $(if $(wildcard .git/.),,$(if $(wildcard .git),$(strip $(subst gi
 KIT_GITDIR := $(if $(KIT_GITLINK),$(abspath $(if $(filter /%,$(KIT_GITLINK)),,$(CURDIR)/)$(KIT_GITLINK)))
 KIT_MAIN := $(if $(findstring /worktrees/,$(KIT_GITDIR)),$(call kit_up,$(call kit_up,$(call kit_up,$(KIT_GITDIR)))),$(CURDIR))
 
-export GOCACHE := $(KIT_MAIN)/.cache/go/build
-export GOMODCACHE := $(KIT_MAIN)/.cache/go/mod
+export GOCACHE := $(HOME)/.devkit/cache/go-build
+export GOMODCACHE := $(HOME)/.devkit/cache/go-mod
 # DK-061 (placement amended 2026-11-16): GOTMPDIR is outside every work tree and outside /var/folders (Spotlight indexes it):
 # <base>/devkit-go/<main checkout path, encoded>, the path with each `_` doubled and then each `/` made `_-` (every `_` starts a
 # two-character token, so the code is prefix-free and injective; stable per repo so the test cache keys on it, ends with the
@@ -31,11 +34,13 @@ export GOLANGCI_LINT_CACHE := $(KIT_MAIN)/.cache/golangci
 export GOFLAGS := $(strip $(filter-out -modcacherw -trimpath,$(GOFLAGS)) -modcacherw -trimpath)
 
 KIT_CACHE_DIRS := $(GOCACHE) $(GOMODCACHE) $(GOTMPDIR) $(GOLANGCI_LINT_CACHE)
-# Create the dirs, and make .cache/ ignore itself so the repo needs no .gitignore edit for it. Done by make's own
+# Create the dirs, and make .cache/ (golangci-lint's) ignore itself so the repo needs no .gitignore edit for it. Done by make's own
 # makefile-remaking step, not at parse time: the stamp is an (empty) included makefile whose recipe makes the dirs;
 # when it is missing (first run, or cache-trim aged it out of GOTMPDIR) make builds it and restarts once. GOTMPDIR is made 0700.
 KIT_CACHE_STAMP := $(GOTMPDIR)/.kit-cache.mk
 -include $(KIT_CACHE_STAMP)
+# The stamp is generated and sits outside the checkout: out of MAKEFILE_LIST, which `make help` greps and a dry run prints.
+MAKEFILE_LIST := $(filter-out $(KIT_CACHE_STAMP),$(MAKEFILE_LIST))
 $(KIT_CACHE_STAMP):
 	@{ [ -d "$(GOTMPDIR)" ] || { mkdir -p "$(GOTMPDIR)" && chmod 0700 "$(GOTMPDIR)"; }; } && mkdir -p $(KIT_CACHE_DIRS) && { [ -f "$(KIT_MAIN)/.cache/.gitignore" ] || printf '*\n' >"$(KIT_MAIN)/.cache/.gitignore"; } && : >$@
 

@@ -21,6 +21,10 @@ Flaky mode (--count N and --flaky-ledger FILE): rows `<pkg>\\t<test>\\t<until YY
 a row past `until` or more than 14 days ahead, a malformed row and a listed test that ran green are red; a listed failure
 inside its date prints and is not red; a package that failed with no failing test (init panic, TestMain os.Exit(1),
 timeout) is red. A package that did not build is exit 2 (unmeasured), which wins over exit 1.
+Test DB skip (DK-174, not --short): a test that skipped with a line naming the testdb unit and its URL variable (`testdb: ...
+TESTDB_URL ...`, the shape of the unit's own `testdb: round trip skipped: TESTDB_URL is unset`) is red even with a ledger row:
+the DB suite could not run. stderr gets `go-test: infra: <pkg> <test>: <line> · next: make kit-testdb-up`. The unit's `-short`
+skip names no URL variable and the light tier is --short, so both stay skips; any other skip is judged as before.
 --skip-pkgs FILE gets the packages with a test-level skip, sorted.
 --results FILE gets one JSON line per package: {"id", "exit", "wall_s", "cached", "tests", "skips", "tier"} (the adapter's unit
 result of go-test.sh; `id` is the repo-relative package dir; a package red by the skip ledger has exit 1; `tier` is --tier).
@@ -44,6 +48,9 @@ PACKAGE_PREFIXES = ("ok", "FAIL", "?", "coverage:")
 MAX_DAYS_AHEAD = 14  # check-select's RAISE_DAYS
 DATE_RE = re.compile(r"^\d{4}-\d\d-\d\d$")
 SKIP_LEDGER = "config/go-skip.ledger"
+TESTDB_NAMESPACE = "testdb: "  # the testdb unit prefixes every message it emits with this
+TESTDB_ENV = "TESTDB_URL"  # and names its server variable in the one it emits when there is no server
+TESTDB_NEXT = "make kit-testdb-up"
 PACKAGE_OUTPUT_CAP = 60  # lines of a package's own output printed when it fails with no failing test
 
 Key = Tuple[str, str]
@@ -79,6 +86,7 @@ class Judge:
         self.names: Dict[str, str] = {}
         self.buffers: Dict[Key, List[str]] = {}
         self.skips: Dict[Key, str] = {}
+        self.infra: Dict[Key, str] = {}  # skipped tests whose output says the test DB was not there
         self.counts: Dict[Key, List[int]] = {}  # (pkg, test) -> [pass, fail]
         self.tested: Set[str] = set()  # raw packages with a test event
         self.pkg_failed: Set[str] = set()  # raw packages with a package-level fail
@@ -168,6 +176,9 @@ class Judge:
             buffered = self.buffers.pop(key, [])
             if key not in self.skips:
                 self.skips[key] = first_skip_line(buffered)
+                down = testdb_down_line(buffered)
+                if down:
+                    self.infra[key] = down
 
     def unit(self, key: str) -> Dict[str, Any]:
         """The result row of package `key`, made on first sight."""
@@ -228,7 +239,11 @@ class Judge:
         red = 0
         ledgered = 0
         for (package, test), reason in self.skips.items():
-            if (package, test) in known:
+            if (package, test) in self.infra and not self.args.short:
+                print(f"go-test: infra: {package}\t{test}: {self.infra[(package, test)]} · next: {TESTDB_NEXT}", file=sys.stderr)
+                self.skip_red.add(package)  # a ledger row does not excuse a DB suite that could not run
+                red = 1
+            elif (package, test) in known:
                 ledgered += 1
             elif self.args.ledger and not self.args.short:
                 print(f"go-test: skip not in {SKIP_LEDGER}: {package}\t{test}\t{reason} (#skip-ledger, standards/testing.md)", file=sys.stderr)
@@ -295,6 +310,16 @@ def first_skip_line(lines: Iterable[str]) -> str:
         for line in chunk.splitlines():
             text = line.strip()
             if text and "skip" in text.lower():
+                return text
+    return ""
+
+
+def testdb_down_line(lines: Iterable[str]) -> str:
+    """The first output line a skipped test wrote that is the testdb unit's and names TESTDB_URL, stripped; else empty."""
+    for chunk in lines:
+        for line in chunk.splitlines():
+            text = line.strip()
+            if TESTDB_NAMESPACE in text and TESTDB_ENV in text:
                 return text
     return ""
 

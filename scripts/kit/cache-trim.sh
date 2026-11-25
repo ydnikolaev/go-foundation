@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # managed by devkit — do not edit; fix upstream in ~/Developer/projects/devkit
-# Purpose: keep the repo-local Go caches under their caps by last use, and the Go temp dir small. Safe when .cache/ does not exist yet.
+# Purpose: keep the Go caches under their caps by last use: the host's build and module caches ($HOME/.devkit/cache/go-build, go-mod,
+#          one pair for every repo), the repo's golangci-lint cache, and the Go temp dir small. Safe when none exists yet.
 # Usage:   scripts/kit/cache-trim.sh [--dry-run] [--force] [--auto]
 #   a run      the build and golangci caches go to cache-lru.py (over its cap: oldest mtime first, down to 0.8 x cap), the
 #              mod cache to cache-mod-prune.py (over its cap: each version no go.sum of the family names, the go.sum of every
@@ -16,17 +17,23 @@
 #   lock       one trim at a time per family (mkdir <stamp dir>/cache-trim.lock, held for the run, stale after 1h): the
 #              loser prints one skip line, exit 0, no stamp; --force does not override
 #   --dry-run  report what a run would delete, change nothing, write no stamp and no record
+#   legacy     DK-176: the Go caches used to live in <main checkout>/.cache/go. Every run (a skip too) removes that one directory
+#              when it is a real directory and none of GOCACHE, GOMODCACHE, GOTMPDIR points into it; nothing else of .cache/ is
+#              touched, and with it gone this does nothing. Its own line, `cache-trim: removed the old <dir> ...`; --dry-run names it only.
 # Record:  a run that is no skip and no dry-run appends one line to <main checkout>/.artifacts/cache-trim.jsonl: {"t": <UTC
 #          ISO>, "mode": "auto"|"force", "cwd": <toplevel>, "kit": <_commit of its .copier-answers.devkit.yml or null>,
 #          "keep_h": H, "build", "golangci", "mod": <each helper's JSON object, null when it could not run>}; lines older
 #          than 30 days are dropped as it appends. Read: standards/testing-go.md#cache-cap.
-# Env:     KIT_CACHE_CAP_GB=5 (build)  KIT_MODCACHE_CAP_GB=5  KIT_GOLANGCI_CAP_GB=1  KIT_CACHE_KEEP_HOURS=3 (the floor)
-#          GOCACHE GOMODCACHE GOTMPDIR GOLANGCI_LINT_CACHE (default: <main checkout>/.cache/go/{build,mod}, .cache/golangci, and
-#          GOTMPDIR <base>/devkit-go/<main checkout path, `_` doubled then `/` made `_-`>, the Makefile's path)
+# Env:     KIT_CACHE_CAP_GB=10 (build)  KIT_MODCACHE_CAP_GB=10  KIT_GOLANGCI_CAP_GB=1  KIT_CACHE_KEEP_HOURS=3 (the floor)
+#          (10: one cache for the host, as the uv cache's cap)
+#          GOCACHE GOMODCACHE GOTMPDIR GOLANGCI_LINT_CACHE (default: $HOME/.devkit/cache/go-build, $HOME/.devkit/cache/go-mod,
+#          <main checkout>/.cache/golangci, and GOTMPDIR <base>/devkit-go/<main checkout path, `_` doubled then `/` made `_-`>, the Makefile's path)
 #          DEVKIT_TMP_BASE (<base>; default $HOME/Developer/.tmp when $HOME/Developer is a directory, else ${TMPDIR:-/tmp})
 #          KIT_STAMP_DIR (default <main checkout>/.artifacts/stamps)
+# Mod cache: the host's go-mod is shared by every repo, but only this checkout family's go.sums are known: a version only
+#          another repo needs, older than the floor, goes when the cache is over its cap, and that repo fetches it again.
 # Safety:  GOCACHE, GOMODCACHE and GOLANGCI_LINT_CACHE must lie strictly inside <main checkout>/.cache/ (main from `git rev-parse
-#          --git-common-dir`); GOTMPDIR strictly inside <main checkout>/.cache/ (the old layout, still accepted) or strictly
+#          --git-common-dir`) or, for GOCACHE and GOMODCACHE, strictly inside $HOME/.devkit/cache/; GOTMPDIR strictly inside <main checkout>/.cache/ (the old layout, still accepted) or strictly
 #          inside <base>/devkit-go/. Paths are canonicalised first, so a symlink or `..` escape is refused. Anything else: one line
 #          is printed and nothing is touched (exit 1). The helpers get only these checked roots.
 # Output:  one summary line. Exit 0 (64 on bad usage or a cap that is not a number, 1 on a refused path).
@@ -42,8 +49,8 @@ for a in "$@"; do
   esac
 done
 
-build_cap="${KIT_CACHE_CAP_GB:-5}"
-mod_cap="${KIT_MODCACHE_CAP_GB:-5}"
+build_cap="${KIT_CACHE_CAP_GB:-10}"
+mod_cap="${KIT_MODCACHE_CAP_GB:-10}"
 lint_cap="${KIT_GOLANGCI_CAP_GB:-1}"
 keep_h="${KIT_CACHE_KEEP_HOURS:-3}"
 for v in "KIT_CACHE_CAP_GB=$build_cap" "KIT_MODCACHE_CAP_GB=$mod_cap" "KIT_GOLANGCI_CAP_GB=$lint_cap" "KIT_CACHE_KEEP_HOURS=$keep_h"; do
@@ -61,8 +68,8 @@ stamp_dir="${KIT_STAMP_DIR:-$main/.artifacts/stamps}"
 stamp="$stamp_dir/cache-trim"
 lock="$stamp_dir/cache-trim.lock"
 record="$main/.artifacts/cache-trim.jsonl"
-: "${GOCACHE:=$main/.cache/go/build}"
-: "${GOMODCACHE:=$main/.cache/go/mod}"
+: "${GOCACHE:=${HOME:-}/.devkit/cache/go-build}"
+: "${GOMODCACHE:=${HOME:-}/.devkit/cache/go-mod}"
 # DK-061: GOTMPDIR lives outside the work tree and outside /var/folders (Spotlight indexes it): <base>/devkit-go/<leaf>,
 # the same path the Makefile makes (<base>: DEVKIT_TMP_BASE, else $HOME/Developer/.tmp when $HOME/Developer is a directory, else
 # ${TMPDIR:-/tmp}; the leaf is the main checkout path with each `_` doubled and then each `/` made `_-`: prefix-free, so injective, no hash).
@@ -83,17 +90,45 @@ canon() {
 }
 allowed="$(canon "$main")/.cache"
 allowed_tmp="$(canon "$tmp_base")/devkit-go"
+allowed_host=""
+if [ -n "${HOME:-}" ] && h="$(canon "$HOME/.devkit/cache")"; then allowed_host="$h"; fi
 for var in GOCACHE GOMODCACHE GOTMPDIR GOLANGCI_LINT_CACHE; do
   c="$(canon "${!var}")" || c=""
   case "$c" in
     ""|*/..|*/../*) c="" ;;
     "$allowed"/*) continue ;;
     "$allowed_tmp"/*) [ "$var" = GOTMPDIR ] && continue ;;
+    "$allowed_host"/*) case "$var" in GOCACHE|GOMODCACHE) [ -n "$allowed_host" ] && continue ;; esac ;;
   esac
-  if [ "$var" = GOTMPDIR ]; then where="$allowed/ or $allowed_tmp/"; else where="$allowed/"; fi
+  case "$var" in
+    GOTMPDIR) where="$allowed/ or $allowed_tmp/" ;;
+    GOCACHE|GOMODCACHE) where="$allowed/ or ${allowed_host:-\$HOME/.devkit/cache}/" ;;
+    *) where="$allowed/" ;;
+  esac
   echo "cache-trim: refusing $var=${!var}: not inside $where (nothing touched)" >&2
   exit 1
 done
+
+# DK-176 legacy: the old repo-local Go caches, <main>/.cache/go. Only that one real directory (a symlink is left, with a note), and
+# only when no cache variable still points into it (an owner's override of the old layout stays whole).
+legacy="$main/.cache/go"
+if [ -d "$legacy" ] && [ ! -L "$legacy" ]; then
+  legacy_c="$(canon "$legacy")" || legacy_c=""
+  in_use=0
+  for var in GOCACHE GOMODCACHE GOTMPDIR; do
+    c="$(canon "${!var}")" || c=""
+    case "$c" in "$legacy_c"|"$legacy_c"/*) in_use=1 ;; esac
+  done
+  if [ -n "$legacy_c" ] && [ "$legacy_c" = "$allowed/go" ] && [ "$in_use" -eq 0 ]; then
+    if [ "$dry" -eq 1 ]; then
+      echo "cache-trim (dry-run): would remove the old $legacy (the Go caches live in ${allowed_host:-\$HOME/.devkit/cache} now)"
+    else
+      chmod -R u+w "$legacy" 2>/dev/null   # the module cache is read-only unless -modcacherw made it
+      rm -rf "$legacy"
+      echo "cache-trim: removed the old $legacy (the Go caches live in ${allowed_host:-\$HOME/.devkit/cache} now)"
+    fi
+  fi
+fi
 
 kb() { if [ -d "$1" ]; then du -sk "$1" 2>/dev/null | awk '{print $1}'; else echo 0; fi; }
 cap_kb() { awk -v gb="$1" 'BEGIN { printf "%d", gb * 1048576 }'; }
@@ -146,6 +181,13 @@ def kit_commit(answers):
         return None
     return m.group(1).strip(chr(34) + chr(39)) if m else None
 
+def tilde(o):
+    # DK-176: a host cache root sits under HOME; the record is written as ~/..., so a repo (or a render) never names the host user
+    home = os.environ.get("HOME", "").rstrip("/")
+    if o and home and str(o.get("root", "")).startswith(home + "/"):
+        return dict(o, root="~" + o["root"][len(home):])
+    return o
+
 def finish(path, dry, mode, cwd, answers, keep_h, build, golangci, mod, notes):
     caches = {"build": obj(build), "golangci": obj(golangci), "mod": obj(mod)}
     kh = float(keep_h)
@@ -170,7 +212,7 @@ def finish(path, dry, mode, cwd, answers, keep_h, build, golangci, mod, notes):
     if dry != "1":
         now = datetime.now(timezone.utc)
         rec = {"t": now.isoformat(timespec="seconds"), "mode": mode, "cwd": cwd, "kit": kit_commit(answers), "keep_h": kh}
-        rec.update(caches)
+        rec.update({k: tilde(v) for k, v in caches.items()})
         cut = now.timestamp() - 30 * 86400
         kept = [l for l in lines(path) if (t_of(l) or 0) >= cut]
         kept.append(json.dumps(rec))
