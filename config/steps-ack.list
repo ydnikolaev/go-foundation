@@ -1,0 +1,6 @@
+# hand steps acknowledged by `devkit update --ack <release>/<id>` (project-owned): <release>/<id>: <actor> <date>
+v0.14.0/optional-gates: owner 2026-11-26
+v0.19.0/design-workflow: owner 2026-11-26
+v0.20.0/lead-close: agent 2026-11-26
+v0.25.0/load-ports: agent 2026-11-26
+v0.26.0/preflight-rows: owner 2026-11-26
