@@ -1,6 +1,10 @@
 # managed by devkit — do not edit; fix upstream in ~/Developer/projects/devkit
-# Docs: ADRs, backlog, rulings, work folders. Formats and lint rules: standards/docs.md. docs.py declares PyYAML in its PEP 723 header, so the goals run under uv (FB-393).
-KIT_DOCS := PYTHONDONTWRITEBYTECODE=1 uv run --quiet --no-project --with pyyaml python3 scripts/kit/docs.py
+# Docs: ADRs, backlog, rulings, work folders. Formats and lint rules: standards/docs.md. docs.py declares PyYAML in its PEP 723 header, so the goals run on the interpreter of the env for that header (scripts/kit/kit-pyenv.py, KIT_PYENV from kit-ports.mk: one env per dependency set, built once; FB-393).
+# Recursive (`=`): KIT_PYENV is defined in kit-ports.mk, whichever file make reads first, and the env is looked up when a recipe runs.
+# The `?=` pair is the same default as kit-ports.mk's (the include order does not matter).
+KIT_UV_DIRS ?= /opt/homebrew/bin /usr/local/bin $(HOME)/.local/bin
+KIT_UV_CACHE ?= $(HOME)/.devkit/cache/uv
+KIT_DOCS = n=docs; t=scripts/kit/docs.py; $(KIT_PYENV_GET) PYTHONDONTWRITEBYTECODE=1 "$$py" "$$t"
 
 # The rulings and backlog stores are written, indexed and linted by `devkit rec` (KIT_DEVKIT, defined in kit-core.mk).
 # Its targets run only once a store index exists (the first `devkit rec` write or `devkit rec index` creates it); a
@@ -22,7 +26,7 @@ docs: ## Regenerate the rec indexes (once a store index exists; no commit) and t
 #   for every repo with this module; KIT_DOCS_TRACKERS=off (exported in the project's Makefile) skips both the call and the need.
 docs-check: ## Lint ADRs, work folders and cross-refs; the trackers through devkit rec check --trackers; with a store index also devkit rec check
 	@if [ "$$KIT_DOCS_TRACKERS" != off ]; then $(KIT_DOCS_NEED_DEVKIT); fi
-	@KIT_DEVKIT="$(KIT_DEVKIT)" $(KIT_DOCS) check
+	@export KIT_DEVKIT="$(KIT_DEVKIT)"; $(KIT_DOCS) check
 	@if $(KIT_DOCS_HAS_INDEX); then $(KIT_DOCS_NEED_DEVKIT); $(KIT_DEVKIT) rec check || exit 1; fi
 
 feature-new: ## Open a work folder: make feature-new SLUG=<kebab-slug>

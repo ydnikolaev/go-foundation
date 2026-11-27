@@ -17,6 +17,8 @@ docker unreachable, and reports a run over 180 s without refusing it; sweep is f
 skips one that rows name but an earlier row hides (one `skipped` line names the pack and that row) and refuses one no row names.
 Clocks KIT_LIGHT_S (900) and KIT_FULL_S (3600) are hang guards: they kill, go red and name the slowest three (a loaded host
 must not trip them).
+Before the first target starts, the install dir (a tracked lockfile) of every node source or manifest among the inputs of the targets to
+run is settled once by scripts/kit/deps.py `ensure`: a typecheck never meets the node_modules a vitest set reinstalls.
 Targets run at once up to make's jobserver (a client: one in kit-select's slot, a fifo token per further one), each printed
 as one block when it ends; `n` in MAKEFLAGS runs nothing. A red coverage-config (the floors files) starts no target. The
 static class runs before every test target (FB-1376): a static red starts none (`stopped before tests <names>: static red
@@ -672,6 +674,42 @@ def plan(t: Tree, rows_: list[Row], reg) -> tuple[dict[str, Target], list[str]]:
             item.inputs.update(found)
     return out, unmapped
 
+NODE_PATH = re.compile(r"\.(?:[cm]?[jt]sx?|vue)\Z|(?:\A|/)(?:package\.json|tsconfig[^/]*\.json|package-lock\.json|pnpm-lock\.yaml)\Z")
+
+def node_deps():
+    """scripts/kit/deps.py (the node install settler of the stack modules) loaded by path; None where the project has none."""
+    return load_beside("deps.py", "kit_deps")
+
+def settle_node(todo, targets: dict[str, Target], t: Tree) -> None:
+    """The one place a node goal's install is decided: before any target starts, `deps.ensure` settles the install dir (the nearest
+    dir at or above the path with a tracked package-lock.json or pnpm-lock.yaml) of each node source or manifest among the inputs of
+    the targets to run, so a typecheck, a lint and a vitest set all find node_modules at the lockfile's key and none installs under
+    another (a first run after an update reinstalls once, here). A key that already matches is `reused`; a dir with no lockfile, a
+    run with no node input and a project with no deps.py settle nothing. A failed install is red (exit 1) and starts no target."""
+    deps = node_deps()
+    if deps is None:
+        return
+    locks = set(deps.LOCKS)
+    dirs = {os.path.dirname(path) or "." for path in t.paths if os.path.basename(path) in locks and "node_modules/" not in "/" + path}
+    need: set[str] = set()
+    for name in todo:
+        for path in targets[name].inputs:
+            if not NODE_PATH.search(path):
+                continue
+            here = os.path.dirname(path) or "."
+            while here not in dirs and here != ".":
+                here = os.path.dirname(here) or "."
+            if here in dirs:
+                need.add(here)
+    if not need:
+        return
+    try:
+        repo = deps.Repo()
+        for folder in sorted(need):
+            deps.ensure(folder, repo=repo)
+    except deps.Fail as fail:
+        raise Stop(1, f"{TAG} node install failed, no target started", str(fail))
+
 def hidden_by(t: Tree, rows_: list[Row], name: str) -> tuple[str, str] | None:
     """FB-1208: (pack, why) of a target rows name that the plan holds not: an earlier row takes its paths, or no path matches
     them; None when no row names it."""
@@ -1072,6 +1110,7 @@ def execute(args: argparse.Namespace) -> int:
     if "n" in (flags.split()[0] if flags.split() and not flags.startswith((" ", "-")) else ""):  # `make -n` runs a `+` line
         say(f"{TAG} -n: would run {' '.join(todo) or 'nothing'}")
         return 0
+    settle_node(todo, targets, t)  # before the first target: a typecheck must not run against a node_modules the vitest set reinstalls
     cover = cover_config()
     run = f"{utc_now():%Y%m%dT%H%M%SZ}-{os.getpid()}"
     ran, red, killed, spent = run_all(targets, todo, tier, run, began, classes, cover, parts)
