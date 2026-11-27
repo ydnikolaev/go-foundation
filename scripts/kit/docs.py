@@ -137,9 +137,30 @@ def active_epics() -> list[tuple[str, Path]]:
     return sorted((p.name, p) for p in base.glob("*") if p.is_dir() and not p.name.startswith("."))
 
 
+def archived_in_head() -> list[tuple[str, Path]]:
+    """The `docs/features/archive/<YYYY>/<slug>` folders of HEAD's tree (R-307: a lane tree is sparse and its disk holds no
+    archive, so the commit is asked, as lib/devkit/core/archive.py does). [] when the root is no checkout of its own (its `.git` is
+    a file, or a folder holding `objects`) or git refuses."""
+    dot = root() / ".git"
+    if not (dot.is_file() or (dot / "objects").is_dir()):
+        return []
+    try:
+        res = subprocess.run(["git", "ls-tree", "-r", "-d", "-z", "--name-only", "HEAD", "--", "docs/features/archive/"],
+                             cwd=root(), capture_output=True, text=True)
+    except OSError:
+        return []
+    if res.returncode != 0:
+        return []
+    paths = [p for p in res.stdout.split("\0") if p.count("/") == 4]  # docs/features/archive/<YYYY>/<slug>
+    return [(p.rsplit("/", 1)[1], root() / p) for p in paths]
+
+
 def archived_epics() -> list[tuple[str, Path]]:
+    """Archived epics: HEAD's tree plus the disk (an epic archived and not yet committed is on disk only; a sparse lane tree's
+    committed ones are in HEAD only; outside a checkout the disk alone answers)."""
     base = root() / "docs/features/archive"
-    return sorted((p.name, p) for p in base.glob("*/*") if p.is_dir())
+    disk = [(p.name, p) for p in base.glob("*/*") if p.is_dir()]
+    return sorted(set(disk) | set(archived_in_head()))
 
 
 def epic_slugs() -> set[str]:

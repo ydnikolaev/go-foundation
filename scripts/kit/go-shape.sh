@@ -2,7 +2,9 @@
 # managed by devkit — do not edit; fix upstream in ~/Developer/projects/devkit
 # Purpose: the go pack's code-shape gate (FB-878, FB-879): an entry package (`package main`, or a dir under cmd/) holds the wiring, not
 #          the features, and no package outgrows its budget. standards/code-shape.md, rules #composition-root and #size-budget.
-# Usage:   scripts/kit/go-shape.sh     (whole tree: tracked and untracked-not-ignored *.go; vendor/, testdata/ and _test.go skipped)
+# Usage:   scripts/kit/go-shape.sh     (whole tree: tracked and untracked-not-ignored *.go; vendor/, testdata/, docs/features/archive/ and _test.go skipped)
+# Archive: docs/features/archive/ is never measured and a ceiling line naming a package under it is ignored (FB-1385): an R-307 sparse lane
+#          tree has no archive on disk, so measuring it made a ceiling for an archive package green in the full tree and red in the lane.
 # Count:   code lines per package (a directory). A line counts when any character on it sits outside a comment: blank lines, `//` lines and
 #          lines wholly inside a /* */ block do not; code with a trailing comment does. `//` or `/*` inside "..." or a `raw string` is text.
 # Bounds:  KIT_GO_ENTRY_LINES (entry package, default 300), KIT_GO_PKG_LINES (any package, default 2000); the environment first, then
@@ -55,6 +57,7 @@ out="$(
   while IFS= read -r -d '' f; do
     [ -f "$f" ] || continue  # tracked but deleted from the work tree
     case "/$f" in */vendor/*|*/testdata/*) continue ;; esac
+    case "$f" in docs/features/archive/*) continue ;; esac  # FB-1385: the archive is off disk in a sparse lane tree
     case "$f" in *_test.go) continue ;; esac
     printf '%s\n' "$f"
   done < <(git ls-files -co --exclude-standard -z -- '*.go') |
@@ -122,6 +125,7 @@ out="$(
             continue
           }
           sub(/^\.\//, "", p); sub(/\/$/, "", p); if (p == "") p = "."
+          if (p == "docs/features/archive" || p ~ /^docs\/features\/archive\//) continue  # FB-1385: never measured, so no ceiling for it
           ceil[p] = v + 0
         }
         close(ceilfile)
