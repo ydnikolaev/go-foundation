@@ -3,7 +3,7 @@
 """deps: Node dependencies keyed by lockfile content, reused, linked from a key-named shared tree, or installed once per key.
 
     deps.py ensure <dir>... | --tracked   settle each install dir: reused, linked or installed (one `deps:<dir>` row each)
-    deps.py key <dir>                     the 16-hex key of the dir (lockfile, package.json, node -v, platform)
+    deps.py key <dir>                     the 16-hex key of the dir (lockfile, package.json, node -v, platform, file: dirs)
     deps.py local <dir>                   0 when a shared node_modules keeps every read inside the checkout, else 1
     deps.py writers <dir>                 0 when nothing a gate runs writes inside node_modules, else 1
     deps.py sweep                         remove the key trees unused for KEEP_S, then the least recently used over CAP_BYTES
@@ -16,8 +16,14 @@ key `installed` it, `where: key`). Else the lockfile's install runs in the dir's
 `why`): npm ci --prefer-offline --no-audit --no-fund (pnpm install --frozen-lockfile --prefer-offline). No install ever runs with a
 symlinked `node_modules` in place. Both static tests read text only (no node needed): `local` (workspaces, file:/link:/workspace: specs,
 the lockfile's local entries, lifecycle scripts, .npmrc; a file: tarball the lockfile pins by integrity is none, and a key build copies
-it) and `writers` (a vite, vitest or astro package with no `cacheDir` outside node_modules, a nuxt package whose nuxt.config leaves vite's
-`cacheDir` or the `buildDir` there, a `tsBuildInfoFile` under node_modules). A postinstall made only of `nuxt prepare` (`nuxi prepare`)
+it; so is a file: directory inside the install dir: its tracked and unignored files join the key by content, and the key build copies
+them to where the spec names them and runs `npm ci --install-links`, so a change in that dir is a new key) and `writers` (a vite, vitest or astro package with no `cacheDir` outside node_modules, an astro package whose own top-level
+`cacheDir` (not vite's) is not set outside it, a vitest package at major 5 or later whose `fsModuleCachePath` is not set outside it
+(or `fsModuleCache` not false), a nuxt package whose nuxt.config leaves vite's `cacheDir` or the `buildDir` there, a `tsBuildInfoFile`
+under node_modules, a pnpm install dir off pnpm's global virtual store). A pnpm install dir (`pnpm-lock.yaml` and no `package-lock.json`)
+never links: one whose pnpm-workspace.yaml sets `virtualStoreType: global` (or `enableGlobalVirtualStore: true`), on a pnpm that reads it,
+is shared by pnpm itself, so every tree runs the install in its own dir (`where: pnpm-global`, DK-284); any other keeps its real dir and
+installs in place, reason `pnpm`, and `writers` names the knob. A postinstall made only of `nuxt prepare` (`nuxi prepare`)
 writes the project's buildDir, not node_modules: the dir links, the key build drops it, and the lane runs it after the link with
 JITI_FS_CACHE=false. A per-run scratch dir (vite's `.vite-temp`) is not a write to a key tree. A key tree outlives the lanes that link it:
 each build, link and reuse through a link touches `<key>/.used`; `sweep` removes a tree unused for KEEP_S (7 days), then, while the
@@ -57,6 +63,14 @@ NUXT_PREPARE = re.compile(r"(nuxt|nuxi) +prepare\Z")
 # nuxt.config knobs that keep a nuxt package's writes out of node_modules: @nuxt/vite-builder puts vite's cache in
 # node_modules/.cache/vite unless `vite.cacheDir`, and @nuxt/kit moves a non-dev build to node_modules/.cache/nuxt/.nuxt unless `buildDir`
 NUXT_KNOBS = ("cacheDir", "buildDir")
+# vitest 5 persists transformed modules in `searchForWorkspaceRoot(root)/node_modules/.vitest-cache/<sha1>` (about 2 000 files) unless
+# `test.fsModuleCachePath` points elsewhere or `test.fsModuleCache` is false (2026-11-28 probe, cli-api.js:5944,5968; vitest 4 writes none)
+VITEST_CACHE_FROM = 5
+# pnpm's own sharing of many checkouts (pnpm.io/global-virtual-store): one of these top-level pnpm-workspace.yaml settings, from the
+# pnpm that reads it, makes node_modules only links into `<store>/links`, so each tree installs in its own dir in seconds and is never
+# linked (DK-284, 2026-11-28 pnpm global store probe). `virtualStoreType` wins when both are set (pnpm.io/settings/node-modules).
+PNPM_GLOBAL = (("virtualStoreType", "global", (11, 23, 0)), ("enableGlobalVirtualStore", "true", (10, 12, 1)))
+PNPM_KNOB = "no-pnpm-global-store (pnpm-workspace.yaml: virtualStoreType: global, standards/speed.md#node-deps)"
 TARBALLS = (".tgz", ".tar.gz")
 INSTALL_TIMEOUT = 900
 LOCAL_MARKER_DAYS = 14
@@ -115,12 +129,17 @@ def node_version() -> str:
 
 
 def key(folder: str) -> str:
-    """The content key of an install dir: sha256 over the lockfile, package.json, `node -v` and the platform, hex 16."""
+    """The content key of an install dir: sha256 over the lockfile, package.json, `node -v` and the platform, then (only when there is
+    one) each `file:` dir it depends on (`file_dirs`): its path, and each file's name and content in sorted order. Hex 16."""
     digest = hashlib.sha256()
     name = lockfile(folder)
     for blob in (read(os.path.join(folder, name)) if name else b"", read(os.path.join(folder, "package.json")),
                  node_version().encode(), f"{sys.platform} {platform.machine()}".encode()):
         digest.update(hashlib.sha256(blob).digest())
+    for path, files in sorted(file_dirs(folder).items()):
+        digest.update(hashlib.sha256(path.encode()).digest())
+        for rel in files:
+            digest.update(hashlib.sha256(rel.encode() + b"\0" + read(os.path.join(folder, path, rel))).digest())
     return digest.hexdigest()[:16]
 
 
@@ -161,6 +180,86 @@ def pnpm_workspace(path: str) -> bool:
     return False
 
 
+def pnpm_version() -> str:
+    """`pnpm --version` of the pnpm on PATH, else ""."""
+    try:
+        return subprocess.run(["pnpm", "--version"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=30).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def pnpm_store(folder: str) -> tuple[str, str] | None:
+    """(file, reason) of what keeps the pnpm install dir `folder` off pnpm's global virtual store, else None (pnpm shares its tree):
+    no top-level `virtualStoreType: global` (or `enableGlobalVirtualStore: true`) in its pnpm-workspace.yaml is `PNPM_KNOB`; a pnpm older
+    than the spelling needs (`packageManager` of package.json, else the pnpm on PATH) is `pnpm-too-old-for-global-store`. Text only."""
+    values: dict[str, str] = {}
+    for line in read(os.path.join(folder, "pnpm-workspace.yaml")).decode("utf-8", "replace").splitlines():
+        got = re.match(r"""(virtualStoreType|enableGlobalVirtualStore)\s*:\s*(['"]?)([^'"\s#]*)\2\s*(?:#.*)?$""", line)
+        if got:
+            values.setdefault(got.group(1), got.group(3))
+    chosen = next(((name, want, since) for name, want, since in PNPM_GLOBAL if name in values), None)
+    if chosen is None or values[chosen[0]] != chosen[1]:
+        return os.path.join(folder, "pnpm-workspace.yaml"), PNPM_KNOB
+    path = os.path.join(folder, "package.json")
+    manager = (package(path) or {}).get("packageManager")
+    spec = manager[len("pnpm@"):] if isinstance(manager, str) and manager.startswith("pnpm@") else pnpm_version()
+    have = re.match(r"v?(\d+)\.(\d+)\.(\d+)", spec.strip())
+    if have is None or tuple(int(n) for n in have.groups()) < chosen[2]:
+        return path, (f"pnpm-too-old-for-global-store ({spec.split('+')[0] or 'no pnpm'}: virtualStoreType needs pnpm 11.23.0, "
+                      "enableGlobalVirtualStore 10.12.1)")
+    return None
+
+
+def pnpm_global(folder: str) -> bool:
+    """True when `folder` is a pnpm install dir on pnpm's global virtual store: pnpm shares it, devkit links nothing (DK-284)."""
+    return lockfile(folder) == "pnpm-lock.yaml" and pnpm_store(folder) is None
+
+
+def literal(text: str, knob: str) -> str | None:
+    """The value of the first `knob: '<string>'` in config text (a quoted literal only), else None."""
+    got = re.search(rf"""\b{knob}\s*:\s*(['"`])([^'"`]*)\1""", text)
+    return got.group(2) if got else None
+
+
+def without_block(text: str, key: str) -> str:
+    """`text` with each `key: { ... }` object (braces balanced, quoted strings skipped) cut out: astro's own `cacheDir` sits at the top
+    level of its config, vite's inside `vite: { ... }`, and the two are different knobs."""
+    out, at = [], 0
+    for head in re.finditer(rf"\b{key}\s*:\s*\{{", text):
+        if head.start() < at:
+            continue
+        depth, i, quote = 1, head.end(), ""
+        while i < len(text) and depth:
+            char = text[i]
+            if quote:
+                quote = "" if char == quote else quote
+                i += 2 if char == "\\" else 1
+                continue
+            quote = char if char in "'\"`" else ""
+            depth += (char == "{") - (char == "}")
+            i += 1
+        out.append(text[at:head.start()])
+        at = i
+    return "".join(out) + text[at:]
+
+
+def major(spec: str) -> int | None:
+    """The highest major a dependency spec allows, read as text (`^5.1.0` is 5, `>=4 <6` is 6, `4.x || 5.x` is 5), None for a spec with no
+    number (`latest`, `*`): an unknown major counts as the newest."""
+    nums = [int(n) for n in re.findall(r"(?<![\w.])\d+", spec)]
+    return max(nums) if nums else None
+
+
+def lists(data, name: str, from_major: int) -> bool:
+    """True when a package.json dict lists `name` in a dependency field at a major of `from_major` or later (no number counts)."""
+    for field in DEPS:
+        specs = data.get(field) if isinstance(data, dict) else None
+        spec = specs.get(name) if isinstance(specs, dict) else None
+        if isinstance(spec, str) and (major(spec) is None or major(spec) >= from_major):
+            return True
+    return False
+
+
 def ancestors(folder: str, top: str) -> list[str]:
     """`folder` and each dir above it up to `top` (real paths)."""
     out, here = [], os.path.realpath(folder)
@@ -171,19 +270,57 @@ def ancestors(folder: str, top: str) -> list[str]:
         here = os.path.dirname(here)
 
 
-def tarball(spec: str) -> str | None:
-    """The normalized path of a `file:` spec naming a .tgz or .tar.gz inside the install dir, else None."""
+def file_path(spec: str) -> str | None:
+    """The normalized path a `file:` spec names when it stays inside the install dir (not the dir itself), else None."""
     if not spec.startswith("file:") or spec.startswith("file://"):
         return None
     path = os.path.normpath(spec[len("file:"):])
-    if not path.endswith(TARBALLS) or os.path.isabs(path) or path == ".." or path.startswith(".." + os.sep):
+    if path == "." or os.path.isabs(path) or path == ".." or path.startswith(".." + os.sep):
         return None
     return path
 
 
-def lock_reads(folder: str) -> tuple[bool, set[str]]:
+def tarball(spec: str) -> str | None:
+    """The normalized path of a `file:` spec naming a .tgz or .tar.gz inside the install dir, else None."""
+    path = file_path(spec)
+    return path if path and path.endswith(TARBALLS) else None
+
+
+def listed(target: str) -> list[str]:
+    """The files of the dir `target` that git tracks or would add (untracked, not ignored), relative to it and sorted, none under a
+    `node_modules`. Empty when an entry is a symlink (a copy would follow it out of the dir) or the dir has no file."""
+    names = [n for n in git("ls-files", "-z", "-co", "--exclude-standard", cwd=target).split("\0")
+             if n and "node_modules" not in n.split("/")]
+    if any(os.path.islink(os.path.join(target, n)) for n in names):
+        return []
+    return sorted(n for n in names if os.path.isfile(os.path.join(target, n)))
+
+
+def file_dirs(folder: str) -> dict[str, list[str]]:
+    """{path: files} for each `file:` dependency in the package.json of `folder` that names a directory inside it (a package.json in
+    it, its real path inside `folder`): `listed` files, relative to that dir. Such a dir is content the key hashes and the key build
+    copies, so a shared node_modules reads nothing outside this checkout through it. A `file:` dir elsewhere is not one."""
+    data = package(os.path.join(folder, "package.json"))
+    out: dict[str, list[str]] = {}
+    base = os.path.realpath(folder)
+    for field in DEPS if data is not None else ():
+        specs = data.get(field)
+        for spec in specs.values() if isinstance(specs, dict) else ():
+            path = file_path(spec) if isinstance(spec, str) else None
+            if path is None or path in out or path.endswith(TARBALLS) or path.split(os.sep)[0] == "node_modules":
+                continue
+            target = os.path.join(folder, path)
+            if os.path.isfile(os.path.join(target, "package.json")) and (os.path.realpath(target) + os.sep).startswith(base + os.sep):
+                files = listed(target)
+                if files:
+                    out[path] = files
+    return out
+
+
+def lock_reads(folder: str, dirs: frozenset[str] | set[str] = frozenset()) -> tuple[bool, set[str]]:
     """Read the lockfile of `folder` as text: (whether it names a local entry, the tarball paths it pins by `integrity`). A `file:`
-    tarball whose resolution carries an integrity is content the lockfile, and so the key, already pins: not a local entry (FB-1373)."""
+    tarball whose resolution carries an integrity is content the lockfile, and so the key, already pins: not a local entry (FB-1373).
+    A link or `file:` entry that names one of `dirs` (the `file_dirs` paths) is no local entry either: the key hashes that dir."""
     name = lockfile(folder)
     if not name:
         return False, set()
@@ -202,30 +339,33 @@ def lock_reads(folder: str) -> tuple[bool, set[str]]:
             if not isinstance(node, dict):
                 continue
             stack.extend(node.values())
-            found = found or node.get("link") is True
+            if node.get("link") is True and os.path.normpath(str(node.get("resolved") or "?")) not in dirs:
+                found = True
             for field in ("resolved", "version"):
                 spec = node.get(field)
                 if isinstance(spec, str) and spec.startswith(("file:", "link:")):
                     path = tarball(spec)
                     if path and isinstance(node.get("integrity"), str) and node["integrity"]:
                         pinned.add(path)
-                    else:
+                    elif file_path(spec) not in dirs:
                         found = True
         return found, pinned
     for resolution in re.findall(r"resolution:\s*\{([^}]*)\}", text):
         if re.search(r"(?:^|[\s,])integrity:\s*\S", resolution):
             pinned.update(p for p in (tarball(s) for s in re.findall(r"""tarball:\s*['"]?(file:[^\s'"(){},]+)""", resolution)) if p)
     specs = re.findall(r"""(?:^|[\s'"@(])((?:link|file):[^\s'"(){},:]*)""", text, re.M)
-    return any(tarball(spec) not in pinned for spec in specs), pinned
+    return any(tarball(spec) not in pinned and file_path(spec) not in dirs for spec in specs), pinned
 
 
 def local(folder: str, top: str | None = None) -> list[tuple[str, str]]:
     """(file, reason) of everything that makes a shared node_modules read outside this checkout: `workspace`, `local-dep`,
     `install-script`, `npmrc`. Read as text; empty when the dir is shareable. A `file:` tarball inside the dir that the lockfile
-    pins by integrity is not a local dep (FB-1373); a `file:` dir is. A postinstall made only of `nuxt prepare` is no install
+    pins by integrity is not a local dep (FB-1373); nor is a `file:` dir inside the install dir (`file_dirs`: the key hashes its
+    content, the key build copies it); a `file:` dir elsewhere is. A postinstall made only of `nuxt prepare` is no install
     script (FB-1374)."""
     top = top or Repo().top
-    lock_local, pinned = lock_reads(folder)
+    dirs = file_dirs(folder)
+    lock_local, pinned = lock_reads(folder, set(dirs))
     found = []
     for here in ancestors(folder, top):
         data = package(os.path.join(here, "package.json"))
@@ -241,7 +381,7 @@ def local(folder: str, top: str | None = None) -> list[tuple[str, str]]:
         for field in DEPS:
             specs = data.get(field)
             if isinstance(specs, dict) and any(isinstance(v, str) and v.startswith(LOCAL_SPECS) and tarball(v) not in pinned
-                                               for v in specs.values()):
+                                               and file_path(v) not in dirs for v in specs.values()):
                 found.append((path, "local-dep"))
                 break
         scripts = data.get("scripts")
@@ -267,9 +407,15 @@ def packages_under(folder: str) -> list[str]:
 
 def writers(folder: str) -> list[tuple[str, str]]:
     """(file, reason) of everything a gate may write inside node_modules: a vite, vitest or astro package whose config sets no
-    `cacheDir` (or one under node_modules), a nuxt package whose nuxt.config sets no `cacheDir` or `buildDir` (or one under
-    node_modules, FB-1374), a `tsBuildInfoFile` under node_modules. Read as text; empty when safe."""
+    `cacheDir` (or one under node_modules), an astro package with no top-level `cacheDir` of its own outside node_modules (vite's does not move
+    `node_modules/.astro`), a vitest package at major 5 or later with no `fsModuleCachePath` outside node_modules (or `fsModuleCache: false`),
+    a nuxt package whose nuxt.config sets no `cacheDir` or `buildDir` (or one under
+    node_modules, FB-1374), a `tsBuildInfoFile` under node_modules, a pnpm install dir off pnpm's global virtual store (`pnpm_store`:
+    pnpm's own install writes that tree on any `pnpm exec`, DK-284). Read as text; empty when safe."""
     found = []
+    gap = pnpm_store(folder) if lockfile(folder) == "pnpm-lock.yaml" else None
+    if gap:
+        found.append(gap)
     for here in packages_under(folder):
         names = sorted(os.listdir(here))
         data = package(os.path.join(here, "package.json")) if "package.json" in names else None
@@ -277,15 +423,29 @@ def writers(folder: str) -> list[tuple[str, str]]:
             configs = [n for n in names if any(fnmatch.fnmatch(n, pat) for pat in CONFIGS)]
             if not configs:
                 found.append((os.path.join(here, "package.json"), "no-config"))
-            for name in configs:
-                text = read(os.path.join(here, name)).decode("utf-8", "replace")
+            texts = {name: read(os.path.join(here, name)).decode("utf-8", "replace") for name in configs}
+            for name, text in texts.items():
                 got = re.search(r"""cacheDir\s*:\s*(['"`])([^'"`]*)\1""", text)
                 if got and "node_modules" in got.group(2):
                     found.append((os.path.join(here, name), "cachedir-in-node_modules"))
                 elif not got and not name.startswith("vitest.workspace."):
                     found.append((os.path.join(here, name), "no-cachedir"))
+                elif fnmatch.fnmatch(name, "astro.config.*"):  # astro's own `cacheDir`, apart from vite's: the sync step and the build write it
+                    own = literal(without_block(text, "vite"), "cacheDir")
+                    if own is None:
+                        found.append((os.path.join(here, name), "no-astro-cachedir"))
+                    elif "node_modules" in own:
+                        found.append((os.path.join(here, name), "astro-cachedir-in-node_modules"))
             if configs and all(n.startswith("vitest.workspace.") for n in configs):
                 found.append((os.path.join(here, configs[0]), "no-cachedir"))
+            if configs and lists(data, "vitest", VITEST_CACHE_FROM):
+                moved = [literal(text, "fsModuleCachePath") for text in texts.values()]
+                off = any(re.search(r"\bfsModuleCache\s*:\s*false\b", text) for text in texts.values())
+                first = next((n for n in configs if n.startswith("vitest.config.")), configs[0])
+                if any(m is not None and "node_modules" in m for m in moved):
+                    found.append((os.path.join(here, first), "vitest-cache-in-node_modules"))
+                elif not off and not any(m is not None for m in moved):
+                    found.append((os.path.join(here, first), "no-vitest-cache"))
         if isinstance(data, dict) and any(isinstance(data.get(f), dict) and "nuxt" in data[f] for f in DEPS):
             configs = [n for n in names if fnmatch.fnmatch(n, "nuxt.config.*")]
             if not configs:
@@ -331,10 +491,12 @@ def stamp_of(modules: str) -> str:
     return read(os.path.join(modules, STAMP)).decode("utf-8", "replace").strip()
 
 
-def outward(modules: str) -> str | None:
+def outward(modules: str, copies: tuple[str, ...] = ()) -> str | None:
     """The first entry of `modules`, of each `@scope/` dir and of pnpm's `.pnpm/*/node_modules/` that is a symlink resolving outside
-    `modules` (by `os.path.realpath`), else None: a local entry the static test missed."""
+    `modules` and outside each of `copies` (by `os.path.realpath`), else None: a local entry the static test missed. A copy is a
+    `file:` dir the key build copied into the key tree, which npm links to when the spec reads `file:./` (npm 11 never copies those)."""
     inside = os.path.realpath(modules)
+    roots = [inside, *(os.path.realpath(c) for c in copies)]
     dirs = [modules]
     try:
         entries = sorted(os.listdir(modules))
@@ -352,15 +514,15 @@ def outward(modules: str) -> str | None:
             continue
         for name in names:
             path = os.path.join(folder, name)
-            if stat.S_ISLNK(os.lstat(path).st_mode) and not (os.path.realpath(path) + os.sep).startswith(inside + os.sep):
+            if stat.S_ISLNK(os.lstat(path).st_mode) and not any((os.path.realpath(path) + os.sep).startswith(r + os.sep) for r in roots):
                 return os.path.relpath(path, os.path.dirname(modules))
     return None
 
 
-def install(label: str, cwd: str, name: str, tag: str) -> None:
-    """Run the lockfile's install in `cwd`, its stdout on our stderr; a missing program, a timeout or a non-zero exit is a Fail whose
-    text ends in `next:`. `label` is the install dir the messages name."""
-    program, args = LOCKS[name][0], LOCKS[name][1]
+def install(label: str, cwd: str, name: str, tag: str, extra: tuple[str, ...] = ()) -> None:
+    """Run the lockfile's install in `cwd` (then `extra` flags), its stdout on our stderr; a missing program, a timeout or a non-zero
+    exit is a Fail whose text ends in `next:`. `label` is the install dir the messages name."""
+    program, args = LOCKS[name][0], (*LOCKS[name][1], *extra)
     command = " ".join([program, *args])
     if shutil.which(program) is None:
         raise Fail(f"{tag} {program} is not on PATH, and {label} has no install · next: install it, then {command} there")
@@ -422,8 +584,9 @@ def size_of(repo: Repo, k: str) -> int:
 
 def build(repo: Repo, folder: str, label: str, k: str, name: str, tag: str) -> str | None:
     """Build the key tree of `k` in place under the key's flock (the caller holds it): copy package.json (less a `nuxt prepare`
-    postinstall) and the lockfile, install with the tree as cwd, scan for an outward link, stamp last. None when stamped; else the
-    entry the scan refused (`<key>.local` is written)."""
+    postinstall), the lockfile and each `file:` dir (`file_dirs`) to where the lockfile names it, install with the tree as cwd (npm with
+    `--install-links` when there is such a dir, so it lands as a real copy), scan for an outward link, stamp last. None when stamped;
+    else the entry the scan refused (`<key>.local` is written)."""
     tree = repo.tree(k)
     if os.path.lexists(tree):
         if stamp_of(repo.nm(k)) == k and not os.path.islink(tree):
@@ -434,17 +597,22 @@ def build(repo: Repo, folder: str, label: str, k: str, name: str, tag: str) -> s
         if os.path.isfile(os.path.join(folder, item)):
             os.makedirs(os.path.dirname(os.path.join(tree, item)), exist_ok=True)
             shutil.copyfile(os.path.join(folder, item), os.path.join(tree, item))
+    dirs = file_dirs(folder)
+    for path, files in dirs.items():  # a `file:` dir sits in the tree where the spec names it; npm reads it there
+        for rel in files:
+            os.makedirs(os.path.dirname(os.path.join(tree, path, rel)), exist_ok=True)
+            shutil.copyfile(os.path.join(folder, path, rel), os.path.join(tree, path, rel))
     data = package(os.path.join(folder, "package.json"))
     if nuxt_prepare(data):  # FB-1374: prepare in the key tree would write its own buildDir and caches there; each lane runs it
         data["scripts"] = {n: s for n, s in data["scripts"].items() if n != "postinstall"}
         with open(os.path.join(tree, "package.json"), "w", encoding="utf-8") as handle:
             handle.write(json.dumps(data, indent=2) + "\n")
     try:
-        install(label, tree, name, tag)
+        install(label, tree, name, tag, ("--install-links",) if dirs and name == "package-lock.json" else ())
     except Fail:
         remove_tree(tree)
         raise
-    bad = outward(repo.nm(k))
+    bad = outward(repo.nm(k), tuple(os.path.join(tree, path) for path in dirs))
     if bad:
         with open(os.path.join(repo.root, k + ".local"), "w", encoding="utf-8") as marker:
             marker.write(bad + "\n")
@@ -483,9 +651,14 @@ def prepare(folder: str, label: str, tag: str) -> None:
 
 
 def refusal(repo: Repo, folder: str, k: str) -> str | None:
-    """The first reason a linked dir may not share a key tree (the `why` of its install), else None."""
+    """The first reason a linked dir may not share a key tree (the `why` of its install), else None. `pnpm-global` first: pnpm
+    shares that tree through its own store, so nothing that only stops a link matters (DK-284)."""
+    if pnpm_global(folder):
+        return "pnpm-global"
     for _file, reason in local(folder, repo.top):
         return reason
+    if lockfile(folder) == "pnpm-lock.yaml":
+        return "pnpm"  # pnpm exec/run in a linked lane reinstalls through the link; its key build needs pnpm-workspace.yaml (2026-11-28 probe)
     if writers(folder):
         return "writers"
     if os.path.exists(os.path.join(repo.root, k + ".local")):
@@ -496,40 +669,42 @@ def refusal(repo: Repo, folder: str, k: str) -> str | None:
 
 
 def settle(repo: Repo, folder: str, label: str, k: str, name: str, tag: str) -> dict:
-    """One install dir under the key's flock: reuse, else link, else install in this tree."""
+    """One install dir under the key's flock: reuse, else link, else install in this tree. A real `node_modules` in a linked worktree
+    that nothing refuses moves to the link whatever its stamp (`replaced: tree`); a refused one, or the main checkout's, stays."""
     modules = os.path.join(folder, "node_modules")
     try:
         mode = os.lstat(modules).st_mode
     except OSError:
         mode = None
-    if mode is not None and not stat.S_ISLNK(mode):
-        if stamp_of(modules) == k:
-            return {"outcome": "reused"}
-    elif mode is not None:
+    real = mode is not None and not stat.S_ISLNK(mode)
+    if mode is not None and not real:
         if os.readlink(modules) == repo.nm(k) and stamp_of(repo.nm(k)) == k and refusal(repo, folder, k) is None:
             touch(repo, k)
             return {"outcome": "reused"}
         os.unlink(modules)  # the link only, never followed
-        mode = None
-    why = None
-    if repo.linked:
-        why = "tree" if mode is not None else refusal(repo, folder, k)
-        if why is None:
-            built = os.path.isdir(repo.nm(k)) and stamp_of(repo.nm(k)) == k
-            bad = None if built else build(repo, folder, label, k, name, tag)
-            if bad is None:
-                os.symlink(repo.nm(k), modules)
-                touch(repo, k)
-                prepare(folder, label, tag)
-                return {"outcome": "linked"} if built else {"outcome": "installed", "where": "key"}
-            why = "local-scan"
-        if why == "tree":
-            why = None
+    why = refusal(repo, folder, k) if repo.linked else None
+    keep = real and (not repo.linked or why is not None)  # the main checkout's real dir, or one a refusal keeps
+    if keep and stamp_of(modules) == k:
+        return {"outcome": "reused"}
+    if repo.linked and not keep and why is None:
+        built = os.path.isdir(repo.nm(k)) and stamp_of(repo.nm(k)) == k
+        bad = None if built else build(repo, folder, label, k, name, tag)
+        if bad is None:
+            if real:
+                remove_tree(modules)  # the real dir goes only once the key tree stands: never followed, never left half-moved
+            os.symlink(repo.nm(k), modules)
+            touch(repo, k)
+            prepare(folder, label, tag)
+            return {"outcome": "linked" if built else "installed", **({} if built else {"where": "key"}), **({"replaced": "tree"} if real else {})}
+        why = "local-scan"
+    shared = why == "pnpm-global" or (not repo.linked and pnpm_global(folder))  # pnpm links it to its own store (DK-284)
+    if keep or shared:
+        why = None  # a kept real dir is reinstalled in place: no `why`, as a tree always did
     install(label, folder, name, tag)
     os.makedirs(modules, exist_ok=True)
     with open(os.path.join(modules, STAMP), "w", encoding="utf-8") as handle:
         handle.write(k + "\n")
-    return {"outcome": "installed", "where": "tree", **({"why": why} if why else {})}
+    return {"outcome": "installed", "where": "pnpm-global" if shared else "tree", **({"why": why} if why else {})}
 
 
 def record(repo: Repo, row: dict) -> None:
@@ -561,9 +736,10 @@ def ensure(folder: str, tag: str = TAG, repo: Repo | None = None) -> dict | None
         got = settle(repo, folder, label, k, name, tag)
     row = {"run": f"{datetime.datetime.now(datetime.timezone.utc):%Y%m%dT%H%M%SZ}-{os.getpid()}",
            "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"), "target": f"deps:{label}",
-           "outcome": got["outcome"], "key": k, "wall_s": round(time.monotonic() - started, 3), **{n: got[n] for n in ("where", "why") if n in got}}
+           "outcome": got["outcome"], "key": k, "wall_s": round(time.monotonic() - started, 3), **{n: got[n] for n in ("where", "why", "replaced") if n in got}}
     record(repo, row)
-    print(" ".join([TAG, label, got["outcome"], k, *[got[n] for n in ("where", "why") if n in got]]), file=sys.stderr, flush=True)
+    print(" ".join([TAG, label, got["outcome"], k, *[got[n] for n in ("where", "why") if n in got], *([f"replaced:{got['replaced']}"] if "replaced" in got else [])]),
+          file=sys.stderr, flush=True)
     return {**got, "key": k}
 
 

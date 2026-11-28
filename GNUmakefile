@@ -8,7 +8,7 @@
 # Makefile: it inherits its parent's decision. Sizes (queue_cores, a goal=cores map over it; the largest goal asked
 # wins) and the extra heavy names come from .devkit/config.env (needs make >= 4.2); a command-line or environment value
 # wins; `KIT_LIGHT_TARGETS` takes goals out of the heavy class (a name also heavy stays heavy). Dev goals are dev-up dev-down dev-status
-# run serve, the patterns dev-% %-run serve-% run-% watch% and the names of `KIT_DEV_TARGETS` (read as KIT_LIGHT_TARGETS is; a name
+# run serve, the patterns dev-% %-run serve-% run-% watch% %-dev %-serve %-watch and the names of `KIT_DEV_TARGETS` (read as KIT_LIGHT_TARGETS is; a name
 # also heavy stays heavy): they never take a slot (FB-1087). No `$(shell)`. Your rules go in Makefile, never here.
 # A project's own docker goals are the `docker_targets` answer, never a Makefile variable: this shim classes before Makefile is read (FB-733).
 # Without the host queue (no heavy_run.py) it is inert: nothing queued, nothing exported. `kit_conf` is the one values
@@ -40,7 +40,7 @@ kit_cores_docker := $(or $(KIT_QUEUE_CORES_DOCKER),$(call kit_val,KIT_QUEUE_CORE
 kit_list := $(subst $(kit_comma), ,$(or $(KIT_HEAVY_TARGETS),$(call kit_val,KIT_HEAVY_TARGETS)))
 kit_lights := $(subst $(kit_comma), ,$(or $(KIT_LIGHT_TARGETS),$(call kit_val,KIT_LIGHT_TARGETS)))
 kit_docker := check-docker $(subst $(kit_comma), ,$(or $(KIT_DOCKER_TARGETS),$(call kit_val,KIT_DOCKER_TARGETS)))
-kit_dev_names := dev-up dev-down dev-status run serve dev-% %-run serve-% run-% watch%
+kit_dev_names := dev-up dev-down dev-status run serve dev-% %-run serve-% run-% watch% %-dev %-serve %-watch
 kit_devs := $(subst $(kit_comma), ,$(or $(KIT_DEV_TARGETS),$(call kit_val,KIT_DEV_TARGETS)))
 kit_light := $(filter-out $(kit_list),check lint fmt vet)
 kit_lit := $(filter-out $(filter $(kit_list) $(kit_docker),$(MAKECMDGOALS)),$(filter $(kit_lights),$(MAKECMDGOALS)))

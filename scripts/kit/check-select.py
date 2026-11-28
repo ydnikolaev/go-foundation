@@ -101,7 +101,8 @@ CLASS_LIGHT = ("check", "lint", "fmt", "vet")
 CLASS_HEAVY = ("check-%", "%-check", "test", "test-%", "e2e%", "%-gate", "build", "build-%", "%-build",
                "image", "image-%", "%-image", "sweep")
 CLASS_DOCKER = ("check-docker",)
-CLASS_DEV = ("dev-up", "dev-down", "dev-status", "run", "serve", "dev-%", "%-run", "serve-%", "run-%", "watch%")
+CLASS_DEV = ("dev-up", "dev-down", "dev-status", "run", "serve", "dev-%", "%-run", "serve-%", "run-%", "watch%",
+             "%-dev", "%-serve", "%-watch")
 # --- end vendored (GNUmakefile) ---
 
 class Stop(Exception):
