@@ -291,6 +291,17 @@ def target_tier(name: str, classes) -> str:
     return units().tier_of(class_match(name, docker) or name in CLASS_DOCKER, declared,
                            target_class(name, *classes) == "heavy")
 
+def left_way_out(name: str, is_goal: bool, classes) -> str:
+    """The tail of a `left for check-full: <x>` line (FB-1398): a lane close merges without <x>, and the way to run it here,
+    only when it is true: KIT_LIGHT_TARGETS moves a target that the name alone made slow, never a goal or a docker target."""
+    heavy, docker, light, dev = classes
+    if is_goal:
+        return "a lane close merges without it; a @goal runs in check-full only"
+    if target_tier(name, (heavy, docker, [*light, name], dev)) == "unit":
+        return (f"a lane close merges without it; KIT_LIGHT_TARGETS={name} runs it here, "
+                "or split its type check into a light target")
+    return "a lane close merges without it; it is slow by KIT_HEAVY_TARGETS, a docker need or a unit's tier marker"
+
 def load_beside(file: str, name: str):
     """A script beside this one, loaded afresh by path (no bytecode written); None when it is absent."""
     path = Path(__file__).resolve().parent / file
@@ -1106,7 +1117,7 @@ def execute(args: argparse.Namespace) -> int:
         left = [name for name in todo if name not in t.sets and (name in goals or target_tier(name, classes) == "slow")]
         todo = {name: dig for name, dig in todo.items() if name not in left}
         for name in left:
-            say(f"{TAG} left for check-full: {name}")
+            say(f"{TAG} left for check-full: {name} ({left_way_out(name, name in goals, classes)})")
     flags = os.environ.get("MAKEFLAGS", "")
     if "n" in (flags.split()[0] if flags.split() and not flags.startswith((" ", "-")) else ""):  # `make -n` runs a `+` line
         say(f"{TAG} -n: would run {' '.join(todo) or 'nothing'}")
