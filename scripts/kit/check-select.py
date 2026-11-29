@@ -32,6 +32,7 @@ Exit: 0 green; 1 red; 2 usage or a malformed row; 3 refusal. Stdlib only, python
 from __future__ import annotations
 
 import argparse
+import array
 import datetime
 import fcntl
 import fnmatch
@@ -372,12 +373,15 @@ class Tree:
         return [path for path in self.paths if path in names or path.startswith(dirs)]
 
 _TREE: Tree | None = None
-_ROWS: list[dict] | None = None  # the store as read once by this process
+_ROWS = None  # the store as this process first read it: `rows()`
+_INDEX = None  # what the selector asks of it: positions, no row held (`Index`)
 
 def reset() -> None:
     """Forget the tree and the store read so far (a caller that changed either)."""
-    global _TREE, _ROWS, _SHAPED
-    _TREE = _ROWS = None
+    global _TREE, _ROWS, _INDEX, _SHAPED
+    if isinstance(_ROWS, StoreRows):
+        _ROWS.close()
+    _TREE = _ROWS = _INDEX = None
     _SHAPED = False
 
 def tree(root: Path | None = None, maps: list[Path] | None = None) -> Tree:
@@ -480,34 +484,177 @@ def kept_rows(kind: str) -> list[dict]:
         out += [row for row in rows_ if isinstance(row, dict)]
     return out
 
-def rows() -> list[dict]:
-    """The store's rows, oldest first, as this process first read them (its own appends are not read back), streamed line
-    by line; a KEPT row an older writer appended is not one of them (its record is, `kept_of`)."""
+CHUNK = 1 << 20  # bytes of the store read at a time
+
+class StoreRows:
+    """The store's rows, oldest first, as a sequence that holds none of them: it keeps the offset and length of each (12 bytes a
+    row; a store of 1.8 M rows parsed into dicts was 1.9 GB) and parses a row when it is asked for. It iterates (one streamed
+    pass, which also learns the offsets), has a length, is indexed (negatives too) and equals a list of the same rows. The file is
+    held open from the first ask: a compaction renames a new store over the path and this one keeps the file it read. A KEPT
+    row an older writer appended is not one of the rows (its record is, `kept_of`)."""
+    def __init__(self, path: Path) -> None:
+        self.at = self.size = None
+        self.lock = threading.Lock()
+        self.handle = None
+        try:
+            self.handle = open(path, "rb")
+        except OSError:
+            self.at, self.size = array.array("Q"), array.array("I")  # a missing store has no rows
+
+    def read(self, pos: int, size: int) -> bytes:
+        with self.lock:
+            self.handle.seek(pos)
+            return self.handle.read(size)
+
+    def scan(self):
+        """(offset, length, row) of each row line, one chunk of the file in memory at a time."""
+        pos, start, tail = 0, 0, b""
+        while self.handle is not None:
+            block = self.read(pos, CHUNK)
+            if not block:
+                break
+            pos += len(block)
+            data = tail + block
+            cut = data.rfind(b"\n") + 1
+            tail = data[cut:]
+            for raw in data[:cut].split(b"\n")[:-1]:
+                yield from self.parsed(start, len(raw) + 1, raw)
+                start += len(raw) + 1
+        if tail:
+            yield from self.parsed(start, len(tail), tail)
+
+    @staticmethod
+    def parsed(start: int, length: int, raw: bytes):
+        try:
+            row = json.loads(raw)
+        except ValueError:
+            return
+        if isinstance(row, dict) and not kept_kind(row.get("target")):
+            yield start, length, row
+
+    def __iter__(self):
+        learn = self.at is None
+        at, size = array.array("Q"), array.array("I")
+        for start, length, row in self.scan():
+            if learn:
+                at.append(start)
+                size.append(length)
+            yield row
+        if learn:
+            self.at, self.size = at, size
+
+    def known(self) -> array.array:
+        if self.at is None:
+            for _row in self:
+                pass
+        return self.at
+
+    def __len__(self) -> int:
+        return len(self.known())
+
+    def __getitem__(self, item):
+        if isinstance(item, slice):
+            return [self[i] for i in range(*item.indices(len(self)))]
+        at = self.known()
+        item = item + len(at) if item < 0 else item
+        if not 0 <= item < len(at):
+            raise IndexError("store row index out of range")
+        return json.loads(self.read(at[item], self.size[item]))
+
+    def __reversed__(self):
+        return (self[i] for i in range(len(self) - 1, -1, -1))
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, (list, StoreRows)) and len(self) == len(other) and all(a == b for a, b in zip(self, other))
+
+    def __repr__(self) -> str:
+        return f"StoreRows({len(self)} rows)"
+
+    def close(self) -> None:
+        if self.handle is not None:
+            self.handle.close()
+            self.handle = None
+
+def rows():
+    """The store's rows, oldest first, as this process first read them (its own appends are not read back): a `StoreRows`, which
+    streams the store and holds no row. Decisions on one digest or target ask `index()`, not a pass over these."""
     global _ROWS
     if _ROWS is None:
         migrate()
-        _ROWS = [row for row, _raw in streamed(store()) if not kept_kind(row.get("target"))] if store() else []
+        _ROWS = StoreRows(store()) if store() else []
     return _ROWS
+
+def hex_key(digest: str):
+    """A digest as the dict key `Index` holds it: its 32 bytes when it is the lowercase hex of a sha256 (65 bytes a key, not 113), else itself."""
+    if len(digest) == 64:
+        try:
+            raw = bytes.fromhex(digest)
+        except ValueError:
+            return digest
+        if raw.hex() == digest:
+            return raw
+    return digest
+
+class Index:
+    """What the selector asks of the store, from one pass over `rows()` that keeps no row: the position of the newest row of each
+    digest (`light`), of its newest row that is red or of the full tier (`full`), of the newest row of each target (`last`), and for
+    the coverage base the run of the newest green row of each target (`green_run`, the run rows under None) and the tree of each
+    run's newest run row (`run_tree`). The row that answers is read back from its position."""
+    def __init__(self, source) -> None:
+        self.source = source
+        self.light: dict = {}
+        self.full: dict = {}
+        self.last: dict[str, int] = {}
+        self.green_run: dict = {}
+        self.run_tree: dict = {}
+        for at, row in enumerate(source):
+            self.add(row, at)
+
+    def add(self, row: dict, at: int) -> None:
+        target, digest, run = row.get("target"), row.get("digest"), row.get("run")
+        run = run if isinstance(run, str) else None
+        if isinstance(digest, str):
+            key = hex_key(digest)
+            self.light[key] = at
+            if row.get("exit") != 0 or row.get("tier") == "full":
+                self.full[key] = at
+        if "target" not in row:  # a run row
+            tree_ = row.get("tree")
+            self.run_tree[run] = tree_ if isinstance(tree_, str) else None
+        if isinstance(target, str):
+            self.last[target] = at
+        if row.get("exit") == 0 and ("target" not in row or isinstance(target, str)):
+            self.green_run[target if "target" in row else None] = run
+
+    def row(self, at: int | None) -> dict | None:
+        return self.source[at] if at is not None else None
+
+def index() -> Index:
+    """The store as the selector asks of it, indexed once by this process; its own appends are not read back."""
+    global _INDEX
+    if _INDEX is None:
+        _INDEX = Index(rows())
+    return _INDEX
 
 def green(digest: str, tier: str = "light") -> dict | None:
     """The newest target row of `digest` that proves `tier`, when green, whatever its age (S13: a green digest stays green until
     its inputs change), else None: a light row answers a light ask only, a full row both, a row with no tier is light; a later
     red voids a green."""
-    for row in reversed(rows()):
-        if row.get("digest") != digest:
-            continue
-        if row.get("exit") != 0:
-            return None
-        if tier != "light" and row.get("tier") != "full":
-            continue
+    held = index()
+    key = hex_key(digest)
+    row = held.row(held.light.get(key))
+    if row is None or row.get("exit") != 0:
+        return None
+    if tier == "light" or row.get("tier") == "full":
         return row
-    return None
+    row = held.row(held.full.get(key))  # the newest red or full row: a red voids, a full green answers
+    return row if row is not None and row.get("exit") == 0 else None
 
 def miss(name: str, parts: dict[str, str], tier: str = "light") -> str:
     """Why `name` has no answer, from the newest row whose `target` is `name`: `new` (no row), `red`, `tier` (a light row, a full ask), `unrecorded` (a row with no `parts`), else the names of the parts that moved, sorted
     and joined by `+` (`inputs`, `env+tools`). The row's own verdict comes before its parts. "" when the row and `parts`
     agree: asked of a unit `green` gave none, that is a row `green` cannot see (another digest of the same parts)."""
-    row = next((r for r in reversed(rows()) if r.get("target") == name), None)
+    row = index().row(index().last.get(name))
     if row is None:
         return "new"
     if row.get("exit") != 0:
@@ -633,12 +780,11 @@ def base_tree(target: str | None = None) -> str | None:
     """The tree of the run that holds the newest green row (of `target`; None: of any run), when git still has it. A run row
     says its units were green (`scope: units`, FB-1323), never that `make check` was: CHECK_EXTRA gates run beside kit-select
     and leave no row; this base is the coverage diff base, which a CHECK_EXTRA red does not touch."""
-    found = rows()
-    for row in reversed(found):
-        if row.get("exit") == 0 and (row.get("target") == target if target else "target" not in row):  # a run row names no target
-            base = next((r.get("tree") for r in reversed(found) if r.get("run") == row.get("run") and "target" not in r), None)
-            return base if isinstance(base, str) and run_git("cat-file", "-e", base + "^{tree}").returncode == 0 else None
-    return None
+    held, key = index(), target or None  # the run rows are held under None
+    if key not in held.green_run:
+        return None
+    base = held.run_tree.get(held.green_run[key])
+    return base if isinstance(base, str) and run_git("cat-file", "-e", base + "^{tree}").returncode == 0 else None
 
 class Target:
     """A map target: its `inputs`, its `own` paths (its row's or module's, no dependency's) and the `modules` it checks."""
