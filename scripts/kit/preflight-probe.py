@@ -7,17 +7,20 @@
                                   `git grep --untracked -I -n -E`; outside a git repo `git grep --no-index --exclude-standard`)
   disk --min-gb <n> --path <p>    at least n GiB free where p lives
   tools <name>...                 each name is on PATH
-  docker                          the daemon answers `docker info --format {{.ServerVersion}}`
+  docker                          the daemon answers `docker info --format {{.ServerVersion}}`; ready with a naming line, no call, when
+                                  DOCKER_HOST carries check-units.py's FENCE_MARK (a fenced light unit has no docker by design, FB-1419)
 Exit: 0 ready, 1 not, 2 usage. Stdlib only, python3 >= 3.9, POSIX."""
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import os
 import re
 import shlex
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 MARKER = "^(<<<<<<<|>>>>>>>)( |$)"
 SHOW = 10  # matches printed before the naming line
@@ -85,7 +88,23 @@ def tools(names: list) -> int:
     return 0
 
 
+def fence_mark() -> str:
+    """check-units.py's FENCE_MARK, loaded by path from beside this script (its one home); empty when the file is absent."""
+    path = Path(__file__).resolve().parent / "check-units.py"
+    if not path.is_file():
+        return ""
+    sys.dont_write_bytecode = True
+    spec = importlib.util.spec_from_file_location("kit_units_fence", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.FENCE_MARK
+
+
 def docker() -> int:
+    mark = fence_mark()
+    if mark and mark in os.environ.get("DOCKER_HOST", ""):
+        print(f"docker.daemon skipped: DOCKER_HOST is fenced ({mark}); a light check unit has no docker by design")
+        return 0
     try:
         out = subprocess.run(["docker", "info", "--format", "{{.ServerVersion}}"], capture_output=True, text=True,
                              stdin=subprocess.DEVNULL)
