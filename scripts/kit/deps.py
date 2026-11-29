@@ -3,13 +3,14 @@
 """deps: Node dependencies keyed by lockfile content, reused, linked from a key-named shared tree, or installed once per key.
 
     deps.py ensure <dir>... | --tracked   settle each install dir: reused, linked or installed (one `deps:<dir>` row each)
-    deps.py key <dir>                     the 16-hex key of the dir (lockfile, package.json, node -v, platform, file: dirs)
+    deps.py key <dir>                     the 16-hex key of the dir (lockfile, package.json, node -v, platform, pnpm layout settings, file: dirs)
     deps.py local <dir>                   0 when a shared node_modules keeps every read inside the checkout, else 1
     deps.py writers <dir>                 0 when nothing a gate runs writes inside node_modules, else 1
     deps.py sweep                         remove the key trees unused for KEEP_S, then the least recently used over CAP_BYTES
 
 An install dir is a dir with a `package-lock.json` (else a `pnpm-lock.yaml`). Its key is sha256 over the lockfile bytes, the
-`package.json` bytes, `node -v` and `sys.platform` + machine. A real `node_modules` whose `.kit-deps-key` equals the key is `reused`.
+`package.json` bytes, `node -v` and `sys.platform` + machine, plus, only when its pnpm-workspace.yaml sets one, the layout settings (virtualStoreType,
+enableGlobalVirtualStore, packageExtensions, publicHoistPattern: FB-1413). A real `node_modules` whose `.kit-deps-key` equals the key is `reused`.
 In a linked worktree, when `local` and `writers` hold, the dir's `node_modules` becomes a symlink to `<git common dir>/kit/deps/<key>/
 node_modules`, a tree built once, in place, under the key's flock, stamped last, and never written after: `linked` (the first lane at a
 key `installed` it, `where: key`). Else the lockfile's install runs in the dir's own tree (`where: tree`, in a linked worktree with
@@ -71,6 +72,9 @@ VITEST_CACHE_FROM = 5
 # linked (DK-284, 2026-11-28 pnpm global store probe). `virtualStoreType` wins when both are set (pnpm.io/settings/node-modules).
 PNPM_GLOBAL = (("virtualStoreType", "global", (11, 23, 0)), ("enableGlobalVirtualStore", "true", (10, 12, 1)))
 PNPM_KNOB = "no-pnpm-global-store (pnpm-workspace.yaml: virtualStoreType: global, standards/speed.md#node-deps)"
+# pnpm-workspace.yaml settings that change what `pnpm install` lays out in node_modules: a change to one is a new key, so a stale install
+# is not `reused` (FB-1413). Other settings and comments in the file leave the key alone.
+PNPM_LAYOUT = frozenset(("virtualStoreType", "enableGlobalVirtualStore", "packageExtensions", "publicHoistPattern"))
 TARBALLS = (".tgz", ".tar.gz")
 INSTALL_TIMEOUT = 900
 LOCAL_MARKER_DAYS = 14
@@ -128,14 +132,33 @@ def node_version() -> str:
         return ""
 
 
+def layout_settings(folder: str) -> str:
+    """The text of the pnpm-workspace.yaml settings that change the node_modules layout (`PNPM_LAYOUT`), each with its indented block,
+    in file order, comments and blank lines dropped; "" when the file or all of them are absent. Text only, no yaml parser: a setting is
+    a top-level `name:` line, its block the lines after it that are indented, a `- item` at column 0, blank or a comment."""
+    out: list[str] = []
+    keep = False
+    for line in read(os.path.join(folder, "pnpm-workspace.yaml")).decode("utf-8", "replace").splitlines():
+        if line[:1] not in (" ", "\t", "-", "#", ""):
+            head = re.match(r"""(?:(['"])(\w+)\1|(\w+))\s*:""", line)
+            keep = bool(head) and (head.group(2) or head.group(3)) in PNPM_LAYOUT
+        if keep and line.strip() and not line.lstrip().startswith("#"):
+            out.append(re.sub(r"\s+#.*$", "", line).rstrip())
+    return "\n".join(out)
+
+
 def key(folder: str) -> str:
     """The content key of an install dir: sha256 over the lockfile, package.json, `node -v` and the platform, then (only when there is
-    one) each `file:` dir it depends on (`file_dirs`): its path, and each file's name and content in sorted order. Hex 16."""
+    one) the pnpm-workspace.yaml layout settings (`layout_settings`), then each `file:` dir it depends on (`file_dirs`): its path, and
+    each file's name and content in sorted order. Hex 16."""
     digest = hashlib.sha256()
     name = lockfile(folder)
     for blob in (read(os.path.join(folder, name)) if name else b"", read(os.path.join(folder, "package.json")),
                  node_version().encode(), f"{sys.platform} {platform.machine()}".encode()):
         digest.update(hashlib.sha256(blob).digest())
+    layout = layout_settings(folder)
+    if layout:  # FB-1413: no such setting, no extra input: a key built before this change stays valid
+        digest.update(hashlib.sha256(b"pnpm-workspace.yaml\0" + layout.encode()).digest())
     for path, files in sorted(file_dirs(folder).items()):
         digest.update(hashlib.sha256(path.encode()).digest())
         for rel in files:

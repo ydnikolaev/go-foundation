@@ -47,7 +47,7 @@ $(KIT_CACHE_STAMP):
 # The trim stays light; its own script test lives in devkit's tests/, not in a render.
 CHECK_EXTRA += cache-trim-auto
 
-.PHONY: cache-trim cache-trim-auto cache-status kit-go-env kit-go-test kit-go-test-flaky kit-go-lint kit-go-fmt kit-go-grep kit-go-shape kit-go-baseline kit-go-add
+.PHONY: cache-trim cache-trim-auto cache-status kit-go-env kit-go-test kit-go-test-flaky kit-go-lint kit-go-fmt kit-go-grep kit-go-shape kit-go-ratchet kit-go-baseline kit-go-add
 
 # FB-1011: PKG and DIR reach the recipe only through the environment (`$(value)`: make never expands them).
 kit-go-add: export GO_ADD_PKG := $(value PKG)
@@ -61,6 +61,10 @@ CHECK_EXTRA += kit-go-grep
 # until the repo writes config/go-shape.ceiling or sets a KIT_GO_* bound in .devkit/config.env, so an update never turns `make check` red.
 CHECK_EXTRA += kit-go-shape
 
+# RATCHET (LR-7): the base check of config/go-lint.ceiling in every `make check`, never narrowed by changed paths: kit-go-lint is a check-map row, so a
+# change that edits only that file would reach no judge. kit-go-shape and kit-go-grep run every check and compare their own file with its base.
+CHECK_EXTRA += kit-go-ratchet
+
 # FB-724 (R-214): the lint baseline, .golangci.yml (managed, govet + errorlint + wrapcheck + nolintlint), in every `make check`.
 # Whole-tree on purpose, not selected by changed paths: golangci-lint is cached (GOLANGCI_LINT_CACHE) and a rule that
 # only fires on touched files lets old breaches hide. GOLANGCI_LINT names the binary (a test points it at a missing one).
@@ -70,7 +74,7 @@ CHECK_EXTRA += kit-go-shape
 # lock instead (retry every 1 s, no deadline); --allow-parallel-runners would drop the lock, so it is not used.
 #
 # T-GO: kit-go-lint is a row of .devkit/check-map.d/go.map (`**/*.go kit-go-lint kit-go-test`), not a CHECK_EXTRA item: a run with changed Go
-# paths (KIT_CHECK_PATHS, light tier, no config/go-lint.ceiling) lints those packages and checks those files and modules; the full tier, a
+# paths (KIT_CHECK_PATHS, light tier; with config/go-lint.ceiling too, the judge then takes --places) lints those packages and checks those files and modules; the full tier, a
 # change of .golangci.yml and `make lint` lint every module. It also refuses an unformatted .go file (gofmt -l) and an untidy go.mod
 # (`go mod tidy -diff`, offline first; a module missing from the cache is fetched once; a run that still fails with no output is a tool failure, exit 2, never a verdict). `make fmt` runs gofmt -w.
 GOLANGCI_LINT ?= golangci-lint
@@ -112,9 +116,11 @@ kit-go-fmt: ## gofmt -w every tracked .go file (not testdata, vendor, _x or .x)
 
 # DK-071: golangci-lint compiles every package of the module into the shared GOCACHE, and without -trimpath each compile is keyed on the
 # work tree path, so every worktree adds its own copy. A probe of one 40-package module from two paths into one empty GOCACHE grew it 51%
-# (149 -> 225 MB); with -trimpath 0.2%. go-test.sh does the same for `go test` (R-270). Findings keep their absolute paths (go-ceiling.sh reads them).
+# (149 -> 225 MB); with -trimpath 0.2%. go-test.sh does the same for `go test` (R-270). Findings keep their absolute paths (ratchet.py reads them).
 # FB-932 (R-259): with config/go-lint.ceiling (project-owned, written once by kit-go-baseline) a run does not exit on findings: every module
-# prints absolute paths, the lines become `<path>\t<linter>\t<line>` and scripts/kit/go-ceiling.sh judges them once, per package and linter.
+# prints absolute paths, the lines become `<path>\t<linter>\t<line>` and scripts/kit/ratchet.py judges them once, per package and linter
+# (standards/ratchet.md). A narrowed run (the light tier with KIT_CHECK_PATHS) hands it `--places`, the places it linted (LR-6 (2)): a listed key of a package
+# not linted is not judged, and its base check is the kit-go-ratchet item's, never narrowed.
 # Any non-zero exit of the tool is then a failure to run (exit 2), never judged. Without the file every finding is red, as before.
 # A build error prints as `<path>:1: : # <pkg>` and the linter `(typecheck)` ends the line after it, so a line with no linter takes the
 # first following line that ends in one (else `unknown`).
@@ -131,7 +137,7 @@ kit-go-lint: ## gofmt, go mod tidy (offline first; a module missing from the cac
 	done; \
 	if [ -z "$$dirs" ]; then echo "kit-go-lint: no go.mod: nothing to lint"; exit 0; fi; \
 	narrow=""; \
-	if [ -n "$$KIT_CHECK_PATHS" ] && [ "$${KIT_TIER:-light}" != full ] && [ ! -f config/go-lint.ceiling ] && [ "$$KIT_GO_CEILING" != write ] \
+	if [ -n "$$KIT_CHECK_PATHS" ] && [ "$${KIT_TIER:-light}" != full ] && [ -z "$$KIT_GO_CEILING" ] \
 	   && ! printf '%s\n' $$KIT_CHECK_PATHS | grep -qx '.golangci.yml'; then narrow=1; fi; \
 	if [ -n "$$narrow" ]; then \
 		targets="$$(printf '%s\n' $$KIT_CHECK_PATHS | awk -v mods="$$dirs" 'BEGIN { n = split(mods, w, " "); for (i = 1; i <= n; i++) own[w[i]] = 1 } \
@@ -176,8 +182,7 @@ kit-go-lint: ## gofmt, go mod tidy (offline first; a module missing from the cac
 	[ -f .golangci.yml ] || { echo "kit-go-lint: .golangci.yml is missing: run devkit update --apply" >&2; exit 2; }; \
 	cfg="$(CURDIR)/.golangci.yml"; \
 	GOFLAGS="$${GOFLAGS:+$$GOFLAGS }-trimpath"; export GOFLAGS; \
-	ceil=""; if [ -f config/go-lint.ceiling ] || [ "$$KIT_GO_CEILING" = write ]; then ceil=1; fi; \
-	wflag=""; if [ "$$KIT_GO_CEILING" = write ]; then wflag=--write; fi; \
+	ceil=""; if [ -f config/go-lint.ceiling ] || [ -n "$$KIT_GO_CEILING" ]; then ceil=1; fi; \
 	top="$$(git rev-parse --show-toplevel 2>/dev/null || pwd)"; found=.artifacts/tmp/go-lint-findings.tsv; \
 	if [ -n "$$ceil" ]; then mkdir -p .artifacts/tmp; : > "$$found"; fi; \
 	rc=0; \
@@ -197,22 +202,34 @@ kit-go-lint: ## gofmt, go mod tidy (offline first; a module missing from the cac
 		fi; \
 	done; \
 	if [ -n "$$ceil" ]; then \
-		KIT_CEILING_TOOL="$$(printf '%s\n' "$$ver" | sed -n 1p)" bash scripts/kit/go-ceiling.sh kit-go-lint config/go-lint.ceiling $$wflag < "$$found"; exit $$?; fi; \
+		export KIT_CEILING_TOOL="$$(printf '%s\n' "$$ver" | sed -n 1p)"; \
+		case "$$KIT_GO_CEILING" in \
+		write) python3 scripts/kit/ratchet.py record --tag kit-go-lint --file config/go-lint.ceiling < "$$found"; exit $$? ;; \
+		new) python3 scripts/kit/ratchet.py record --new-only --tag kit-go-lint --file config/go-lint.ceiling < "$$found"; exit $$? ;; \
+		esac; \
+		if [ -n "$$narrow" ]; then \
+			places="$$(printf '%s\n' "$$targets" | awk -F'\t' '{ o = $$1; a = $$2; if (a == "./...") p = (o == "." ? "./..." : o "/..."); else if (a == ".") p = o; else { r = substr(a, 3); p = (o == "." ? r : o "/" r) } print p }')"; \
+			python3 scripts/kit/ratchet.py check --tag kit-go-lint --file config/go-lint.ceiling --no-base --places $$places < "$$found"; exit $$?; \
+		fi; \
+		python3 scripts/kit/ratchet.py check --tag kit-go-lint --file config/go-lint.ceiling --no-base < "$$found"; exit $$?; fi; \
 	if [ "$$rc" -ne 0 ]; then echo "kit-go-lint: adopting with old findings? standards/adopt.md#go-baseline" >&2; fi; \
 	exit $$rc
 
 kit-go-grep: ## Refuse //nolint and time.Sleep in _test.go files (whole tree); config/go-grep.ceiling counts old ones
 	@bash scripts/kit/go-test-grep.sh
 
-kit-go-baseline: ## Record today's Go lint and grep findings in config/go-lint.ceiling and config/go-grep.ceiling; refuses a file that exists
-	@for f in config/go-lint.ceiling config/go-grep.ceiling; do \
-		if [ -e "$$f" ]; then echo "kit-go-baseline: $$f exists: lower or raise a line by hand" >&2; exit 1; fi; \
+kit-go-baseline: ## Record today's Go shape, lint and grep findings in config/go-shape.ceiling, config/go-lint.ceiling and config/go-grep.ceiling: a missing file is written, an existing one gets only the measures it lacks
+	@for g in lint grep shape; do \
+		mode=write; if [ -e "config/go-$$g.ceiling" ]; then mode=new; fi; \
+		$(MAKE) --no-print-directory KIT_GO_CEILING=$$mode kit-go-$$g || exit $$?; \
 	done; \
-	$(MAKE) --no-print-directory KIT_GO_CEILING=write kit-go-lint && $(MAKE) --no-print-directory KIT_GO_CEILING=write kit-go-grep && \
-	echo "kit-go-baseline: both ceiling files written: commit them, then run make check"
+	echo "kit-go-baseline: the three ceiling files are recorded: commit them, then run make check"
 
 kit-go-shape: ## Code-shape gate: an entry package over 300 code lines, any package over 2000 (advisory until config/go-shape.ceiling exists)
 	@bash scripts/kit/go-shape.sh
+
+kit-go-ratchet: ## Compare each Go baseline file (config/go-lint.ceiling, go-shape.ceiling, go-grep.ceiling; a deleted one too) with its text at the base: a raise needs `# raise: <why>`, a dropped measure a header reason
+	@python3 scripts/kit/ratchet.py base --tag kit-go-ratchet --file config/go-lint.ceiling config/go-shape.ceiling config/go-grep.ceiling
 
 # A dev goal, in no check map: kit-go-lint keeps its GOPROXY=off tidy check and stays the gate. The GOTMPDIR and GOFLAGS are the ones exported above.
 # PKG is quoted, so a value with spaces stays one word; a flag such as -u still reaches `go get` as its own argument.

@@ -9,7 +9,11 @@
 #          lines wholly inside a /* */ block do not; code with a trailing comment does. `//` or `/*` inside "..." or a `raw string` is text.
 # Bounds:  KIT_GO_ENTRY_LINES (entry package, default 300), KIT_GO_PKG_LINES (any package, default 2000); the environment first, then
 #          .devkit/config.env. config/go-shape.ceiling (project-owned) lists `<pkg> <max lines>`: a listed package may be at most that
-#          (it replaces the default bound for it); a line above the package's size is a finding too (`lower it to <n>`), so the number only falls.
+#          (it replaces the default bound for it); a line above the package's size is a finding too (the judge names the number to go down to), so the number only falls.
+# Judge:   the awk below only counts and prints one row per package (`<pkg>\t<entry-lines|pkg-lines>\t<n>\t`); scripts/kit/ratchet.py judges them
+#          (standards/ratchet.md): the bounds, the ceiling file, the lowering prompt, and the base check of config/go-shape.ceiling on every run.
+#          KIT_GO_CEILING=write records the file from today's counts (a line per package over its bound; refuses one that exists), KIT_GO_CEILING=new
+#          is `record --new-only` (a measure the file lacks; make kit-go-baseline picks the one that fits).
 # Opt-in:  the gate fails (exit 1) only when config/go-shape.ceiling exists (even empty) or a KIT_GO_* bound is set. Until then it prints the
 #          findings and an `advisory` line and exits 0, so the first update of a repo with a large package leaves `make check` green.
 # Output:  one `kit-go-shape: <pkg> <n> lines > <bound> (#composition-root|#size-budget, standards/code-shape.md)` line per finding (stderr when it fails, stdout
@@ -18,6 +22,7 @@ set -uo pipefail
 set -f
 
 top="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$top" || exit 2
 
 CEILING="config/go-shape.ceiling"
@@ -50,10 +55,7 @@ pkg_bound="$(bound KIT_GO_PKG_LINES 2000)"; rc=$?
 [ "$rc" -eq 1 ] && exit 2
 [ "$rc" -eq 3 ] && optin=1
 
-ceiling_file=""
-[ -f "$CEILING" ] && ceiling_file="$CEILING"
-
-out="$(
+rows="$(
   while IFS= read -r -d '' f; do
     [ -f "$f" ] || continue  # tracked but deleted from the work tree
     case "/$f" in */vendor/*|*/testdata/*) continue ;; esac
@@ -61,7 +63,7 @@ out="$(
     case "$f" in *_test.go) continue ;; esac
     printf '%s\n' "$f"
   done < <(git ls-files -co --exclude-standard -z -- '*.go') |
-  LC_ALL=C awk -v entry="$entry_bound" -v pkgb="$pkg_bound" -v ceilfile="$ceiling_file" '
+  LC_ALL=C awk '
     # count(f): sets cnt (code lines) and ismain (first code line is `package main`).
     function count(f,   line, n, i, c, c2, d, has, code, seen) {
       cnt = 0; ismain = 0; seen = 0; inblock = 0; inraw = 0
@@ -103,7 +105,6 @@ out="$(
       close(f)
     }
     function isentry(p) { return p == "cmd" || p ~ /^cmd\// || p ~ /\/cmd$/ || p ~ /\/cmd\// }
-    function finding(msg) { print msg; bad++ }
     {
       f = $0; d = f; sub(/\/[^\/]*$/, "", d); if (d == f) d = "."
       count(f)
@@ -112,53 +113,24 @@ out="$(
       if (ismain) main[d] = 1
     }
     END {
-      if (ceilfile != "") {
-        ln = 0
-        while ((getline l < ceilfile) > 0) {
-          ln++; sub(/\r$/, "", l)
-          if (l ~ /^[ \t]*(#|$)/) continue
-          nf = split(l, w, /[ \t]+/); k = 1
-          if (w[1] == "") k = 2
-          p = w[k]; v = w[k + 1]
-          if (p == "" || v == "" || v ~ /[^0-9]/ || (k + 2 <= nf && w[k + 2] != "" && w[k + 2] !~ /^#/)) {
-            finding("kit-go-shape: " ceilfile " line " ln ": want `<pkg> <max lines>`")
-            continue
-          }
-          sub(/^\.\//, "", p); sub(/\/$/, "", p); if (p == "") p = "."
-          if (p == "docs/features/archive" || p ~ /^docs\/features\/archive\//) continue  # FB-1385: never measured, so no ceiling for it
-          ceil[p] = v + 0
-        }
-        close(ceilfile)
-      }
       for (j = 1; j <= np; j++) {
-        p = order[j]; n = size[p]; e = main[p] || isentry(p)
-        if (p in ceil) {
-          if (n > ceil[p]) finding("kit-go-shape: " p " " n " lines > " ceil[p] " (#" (e ? "composition-root" : "size-budget") ", standards/code-shape.md)")
-          else if (ceil[p] > n) finding("kit-go-shape: " p " ceiling " ceil[p] " > size " n ": lower it to " n " (#size-budget, standards/code-shape.md)")
-        } else if (e && n > entry + 0) finding("kit-go-shape: " p " " n " lines > " entry " (#composition-root, standards/code-shape.md)")
-        else if (n > pkgb + 0) finding("kit-go-shape: " p " " n " lines > " pkgb " (#size-budget, standards/code-shape.md)")
+        p = order[j]
+        printf "%s\t%s\t%d\t\n", p, (main[p] || isentry(p)) ? "entry-lines" : "pkg-lines", size[p]
       }
-      for (p in ceil) if (!(p in size) && ceil[p] > 0) finding("kit-go-shape: " p " ceiling " ceil[p] " > size 0: lower it to 0 (#size-budget, standards/code-shape.md)")
-      print "#pkgs " np
     }
   '
 )"
 
-pkgs="$(printf '%s\n' "$out" | sed -n 's/^#pkgs //p')"
-findings="$(printf '%s\n' "$out" | grep -v '^#pkgs ' || true)"
-: "${pkgs:=0}"
-
-if [ -z "$findings" ]; then
-  echo "kit-go-shape: $pkgs package(s) within bounds"
-  exit 0
+common=(--tag kit-go-shape --file "$CEILING" --bound "entry-lines=$entry_bound" --bound "pkg-lines=$pkg_bound")
+case "${KIT_GO_CEILING:-}" in
+  write) printf '%s' "$rows" | KIT_CEILING_TOOL="go-shape.sh" python3 "$here/ratchet.py" record "${common[@]}"; exit $? ;;
+  new) printf '%s' "$rows" | KIT_CEILING_TOOL="go-shape.sh" python3 "$here/ratchet.py" record --new-only "${common[@]}"; exit $? ;;
+esac
+if [ -f "$CEILING" ]; then
+  printf '%s' "$rows" | python3 "$here/ratchet.py" check "${common[@]}"
+elif [ "$optin" -eq 1 ]; then
+  printf '%s' "$rows" | python3 "$here/ratchet.py" check "${common[@]}" --allow-missing
+else
+  printf '%s' "$rows" | python3 "$here/ratchet.py" check "${common[@]}" --allow-missing --advisory="write it to enforce, standards/code-shape.md#adopt"
 fi
-
-count="$(printf '%s\n' "$findings" | wc -l | tr -d ' ')"
-if [ "$optin" -eq 1 ]; then
-  printf '%s\n' "$findings" >&2
-  echo "kit-go-shape: $count finding(s) in $pkgs package(s): red" >&2
-  exit 1
-fi
-printf '%s\n' "$findings"
-echo "kit-go-shape: advisory (no config/go-shape.ceiling); write it to enforce, standards/code-shape.md#adopt"
-exit 0
+exit $?

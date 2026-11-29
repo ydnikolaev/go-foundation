@@ -8,8 +8,9 @@
 # Usage:   scripts/kit/go-test-grep.sh     (whole tree: tracked and untracked-not-ignored *.go, hits only in *_test.go; vendor/, testdata/ and .artifacts/ skipped)
 # Output:  one `file:line:text` line per hit on stderr, one summary line. Exit 0 clean, 1 a hit. A red run with a `count` hit ends with a `next:` pointer.
 # The one hatch is the adoption ceiling (FB-932, R-259), which only goes down: with config/go-grep.ceiling (project-owned, written once by
-#          `make kit-go-baseline`) the hits are counted per package and pattern (`nolint`, `sleep`, `count`) and judged by go-ceiling.sh: a key over its
-#          ceiling is red, a ceiling above its count says `lower it to <n>`. KIT_GO_CEILING=write writes that file (refuses one that exists).
+#          `make kit-go-baseline`) the hits are counted per package and pattern (`nolint`, `sleep`, `count`) and judged by scripts/kit/ratchet.py
+#          (standards/ratchet.md): a key over its ceiling is red, a ceiling above its count is asked to be lowered, and the file is compared with
+#          its text at the base on every run. KIT_GO_CEILING=write writes that file (refuses one that exists), KIT_GO_CEILING=new is `record --new-only`.
 #          Without the file every hit is red, and a red run ends with a pointer to standards/adopt.md#go-baseline.
 #          Fix the finding, or poll with a deadline (a channel, a ticker, `eventually`) not a sleep.
 set -uo pipefail
@@ -21,15 +22,15 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 CEILING="config/go-grep.ceiling"
 write=0
-[ "${KIT_GO_CEILING:-}" = "write" ] && write=1
+case "${KIT_GO_CEILING:-}" in write) write=1 ;; new) write=2 ;; esac
 mode=plain
-{ [ -f "$CEILING" ] || [ "$write" -eq 1 ]; } && mode=ceiling
+{ [ -f "$CEILING" ] || [ "$write" -ne 0 ]; } && mode=ceiling
 
 hits=0
 files=0
 rows=""
 tab="$(printf '\t')"
-# hit PATH CHECK LINE MESSAGE: a plain run prints the hit; a ceiling run keeps it as a row for go-ceiling.sh.
+# hit PATH CHECK LINE MESSAGE: a plain run prints the hit; a ceiling run keeps it as a row for ratchet.py (`<path>\t<check>\t<text>`, one hit).
 hit() {
   if [ "$mode" = ceiling ]; then
     rows+="$1$tab$2$tab$1:$3"$'\n'
@@ -81,10 +82,13 @@ while IFS= read -r -d '' f; do
 done < <(git ls-files -co --exclude-standard -z -- . ':(exclude).artifacts')
 
 if [ "$mode" = ceiling ]; then
+  judge=(python3 "$here/ratchet.py")
   if [ "$write" -eq 1 ]; then
-    printf '%s' "$rows" | KIT_CEILING_TOOL="go-test-grep.sh" bash "$here/go-ceiling.sh" kit-go-grep "$CEILING" --write
+    printf '%s' "$rows" | KIT_CEILING_TOOL="go-test-grep.sh" "${judge[@]}" record --tag kit-go-grep --file "$CEILING"
+  elif [ "$write" -eq 2 ]; then
+    printf '%s' "$rows" | KIT_CEILING_TOOL="go-test-grep.sh" "${judge[@]}" record --new-only --tag kit-go-grep --file "$CEILING"
   else
-    printf '%s' "$rows" | KIT_CEILING_TOOL="go-test-grep.sh" bash "$here/go-ceiling.sh" kit-go-grep "$CEILING"
+    printf '%s' "$rows" | "${judge[@]}" check --tag kit-go-grep --file "$CEILING"
   fi
   rc=$?
   if [ "$rc" -ne 0 ] && [ "$counthits" -gt 0 ]; then echo "next: standards/testing-go.md#adopt-in-a-devkit-repo" >&2; fi
