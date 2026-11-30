@@ -1,0 +1,24 @@
+{
+  "id": "repofile",
+  "stack": "go",
+  "kind": "primitive",
+  "stability": "experimental",
+  "summary": "Read one file by a relative path from untrusted input: refuses paths leaving the root, symlinks, non-regular files and oversize",
+  "keywords": [
+    "path traversal",
+    "directory traversal",
+    "symlink",
+    "size limit",
+    "safe file read",
+    "untrusted path",
+    "os.root"
+  ],
+  "use_when": [
+    "a tool opens a path that a checked-in config names"
+  ],
+  "not_for": [
+    "writing, listing or walking a tree: it reads one file, so use os.Root",
+    "fetching a URL: use safehttp"
+  ],
+  "pairs": []
+}

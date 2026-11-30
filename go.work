@@ -14,6 +14,7 @@ use (
 	./units/moderation
 	./units/own-avatar
 	./units/reactions
+	./units/repofile
 	./units/safehttp
 	./units/slogtest
 	./units/telegram-fake

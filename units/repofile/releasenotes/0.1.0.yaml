@@ -1,0 +1,23 @@
+schema: foundation/releasenotes/v1
+version: 0.1.0
+released: unreleased
+headline: First release, a guarded read of one file under a root by a relative path, taken from a consumer
+changes:
+  - id: REPOFILE-0100-1
+    kind: feat
+    impact: normal
+    subject: Guarded read of one repo-relative file as a shared unit
+    detail: >-
+      Read returns the bytes of a regular file under a root, at most a limit. It refuses a path that leaves the root
+      (ErrOutside), a symlink (ErrSymlink), anything but a regular file (ErrNotRegular) and a file over the limit
+      (ErrTooLarge). Outside applies the path rule on its own. Taken from a consumer at its own tested state.
+    affects:
+      - repofile.Read
+      - repofile.Outside
+      - repofile.ErrOutside
+      - repofile.ErrSymlink
+      - repofile.ErrNotRegular
+      - repofile.ErrTooLarge
+    action:
+      scope: none
+      why: A first import has nothing to migrate; the unit README's Install and Wire sections are the steps.
