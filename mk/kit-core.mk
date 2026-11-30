@@ -9,8 +9,9 @@ CHECK_EXTRA += kit-check
 CHECK_EXTRA += kit-harness
 CHECK_EXTRA += kit-commands
 CHECK_EXTRA += kit-workflows
+CHECK_EXTRA += kit-test-grep
 
-.PHONY: kit-check kit-harness kit-commands kit-workflows
+.PHONY: kit-check kit-harness kit-commands kit-workflows kit-test-grep
 
 kit-check: ## live workaround markers are listed (conflict markers: preflight's git.conflict row)
 	@if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then echo "kit-check: ok (workaround scan skipped: no git work tree)"; exit 0; fi; \
@@ -47,6 +48,12 @@ KIT_WORKFLOWS_NEED_DEVKIT = set -- $(KIT_DEVKIT); command -v "$$1" >/dev/null 2>
 kit-workflows: ## the project's workflow scripts keep the convention and pass their scenarios against fake agents (`devkit workflow test`)
 	@$(KIT_WORKFLOWS_NEED_DEVKIT); \
 	$(KIT_DEVKIT) workflow test
+
+# The test-world refusal (WORLDS, REQ-17, R-317): a test file the change touches (and only that one) may not hold more sites that build a
+# repo, a binary or a temp tree per test than at the base (scripts/kit/test-grep.py; no baseline file: an untouched file is never read).
+# The base is ratchet.py's: KIT_RATCHET_BASE, else the merge-base with KIT_TRUNK or main.
+kit-test-grep: ## a changed test file builds no more repos, binaries or temp trees per test than at its base (scripts/kit/test-grep.py)
+	@python3 scripts/kit/test-grep.py
 
 # This project's page of the host overview (`devkit overview`, standards/make.md §7): built first when missing or stale,
 # then opened. OVERVIEW_FLAGS passes more flags (`--no-open` prints the page path only).
