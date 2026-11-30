@@ -1,6 +1,6 @@
 schema: foundation/releasenotes/v1
 version: 0.1.0
-released: unreleased
+released: 2026-11-30
 headline: First release, a guarded read of one file under a root by a relative path, taken from a consumer
 changes:
   - id: REPOFILE-0100-1
