@@ -69,6 +69,19 @@ def id_prefix() -> str:
     return val
 
 
+def id_aliases() -> list[str]:
+    """Former backlog id prefixes (`devkit rec prefix` writes them): env KIT_ID_PREFIX_ALIASES, else its .devkit/config.env
+    line; comma-separated, newest last; empty means none. A token that is no prefix is left out (`devkit rec check` names it)."""
+    val = os.environ.get("KIT_ID_PREFIX_ALIASES", "").strip()
+    cfg = root() / ".devkit/config.env"
+    if not val and cfg.is_file():
+        for line in cfg.read_text(encoding="utf-8").splitlines():
+            m = re.match(r"\s*KIT_ID_PREFIX_ALIASES\s*=\s*[\"']?([A-Za-z0-9,]*)[\"']?\s*(?:#.*)?$", line)
+            if m:
+                val = m.group(1)
+    return [t for t in (x.strip() for x in val.split(",")) if re.fullmatch(r"[A-Z][A-Z0-9]*", t)]
+
+
 def rel(path: Path) -> str:
     try:
         return str(path.relative_to(root()))
@@ -353,6 +366,12 @@ def unqualified(line: str) -> str:
 
 
 def lint_cross_ref() -> list[str]:
+    return cross_ref()[0]
+
+
+def cross_ref() -> tuple[list[str], list[str]]:
+    """The unknown references of docs/ and .claude/ (the problems), and the warnings: a cite of a former id prefix whose
+    current id is stored is no problem, but it is named (`<A>-n is <pre>-n (former id prefix)`)."""
     r = root()
     adrs = {m.group(1) for p in (r / "docs/decisions").glob("ADR-*.md")
             if (m := re.match(r"(ADR-\d{3})", p.name))}
@@ -365,10 +384,12 @@ def lint_cross_ref() -> list[str]:
     rs = legacy | (stored_ids(r / "docs/rulings", "R-", slug=False) if store else set())
     known = {"ADR": adrs, "R": {r_key(i) for i in rs}}  # R-n of any width is one ruling: R-001 is R-1.md
     known[pre] = known.get(pre, set()) | items
+    former = [a for a in id_aliases() if a not in (pre, "ADR", "R")]
     rn = r"\d+" if store else r"\d{3}"  # a two-digit R-89 in prose is a host ruling unless the project keeps R-n files
-    cite = rf"\b(?:(?:ADR|{pre})-\d{{3}}|R-{rn})\b"
+    alt = "|".join(re.escape(x) for x in sorted({"ADR", pre, *former}, key=lambda x: (-len(x), x)))
+    cite = rf"\b(?:(?:{alt})-\d{{3}}|R-{rn})\b"
     files = sorted(set((r / "docs").rglob("*.md")) | set((r / ".claude").rglob("*.md")))
-    out = []
+    out, warned = [], []
     for f in files:
         rel = f.relative_to(r).parts
         # research/ notes copy other repos' docs: not scanned, at docs/ or in a work folder (FB-339);
@@ -379,10 +400,19 @@ def lint_cross_ref() -> list[str]:
         bad = set()
         for n, line in enumerate(strip_fences(f.read_text(encoding="utf-8", errors="replace")).splitlines(), 1):
             for m in re.finditer(cite, unqualified(line)):
-                if r_key(m.group(0)) not in known[m.group(0).split("-")[0]] and m.group(0) not in bad:
-                    bad.add(m.group(0))
-                    out.append(err(f, f"line {n}: unknown reference {m.group(0)}"))
-    return out
+                c = m.group(0)
+                head, num = c.split("-", 1)
+                if head in former:
+                    now = f"{pre}-{num}"
+                    if now in items:
+                        warned.append(err(f, f"line {n}: {c} is {now} (former id prefix)"))
+                    elif c not in bad:
+                        bad.add(c)
+                        out.append(err(f, f"line {n}: unknown reference {c}"))
+                elif r_key(c) not in known[head] and c not in bad:
+                    bad.add(c)
+                    out.append(err(f, f"line {n}: unknown reference {c}"))
+    return out, warned
 
 
 # ---------------------------------------------------------------- generated indexes
@@ -503,9 +533,10 @@ def cmd_index() -> int:
 def cmd_check(quiet: bool) -> int:
     skip_trackers = trackers_off()
     caps = [e for _, edir in active_epics() for e in lint_caps(edir)]  # an archive is frozen: its record is not trimmed
+    refs, former = cross_ref()
     problems = (lint_adrs() + ([] if skip_trackers else lint_trackers()) + caps
-                + lint_cross_ref() + lint_generated() + lint_release_runbook())
-    for line in sorted({w for _, edir in active_epics() for w in warn_caps(edir)}):
+                + refs + lint_generated() + lint_release_runbook())
+    for line in sorted({w for _, edir in active_epics() for w in warn_caps(edir)} | set(former)):
         print(line, file=sys.stderr)  # FB-1116: a warning, the exit code is not touched
     for line in sorted(set(problems)):
         print(line)
