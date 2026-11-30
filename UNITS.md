@@ -13,6 +13,7 @@
 | moderation | primitive | experimental | member reports, hiding, warnings and mutes with an append-only log |
 | own-avatar | primitive | experimental | an HTTP handler that serves only the signed-in user's own profile photo |
 | reactions | primitive | experimental | one-per-user reaction rules on a target: idempotent put and remove, each answering the count and whether the user's is in it |
+| repofile | primitive | experimental | Read one file by a relative path from untrusted input: refuses paths leaving the root, symlinks, non-regular files and oversize |
 | safehttp | primitive | experimental | HTTP client for URLs you do not control: refuses private, loopback and metadata addresses, caps body and redirects, one lookup per dial |
 | slogtest | primitive | experimental | capture the default slog logger in a test and decode its JSON lines |
 | telegram-fake | primitive | experimental | fake Telegram Bot API over HTTP for tests: keeps each call's path and body, answers with one reply you set |
