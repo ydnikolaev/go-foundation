@@ -4,14 +4,15 @@
 
 It hangs on `check`, `check-full` and `check-docker` as a prerequisite in the managed GNUmakefile, which a project's own
 recipe cannot route around, and `devkit update --apply` runs it after a render. It reads make's own database
-(`make -pRrq :`, nothing runs, never printed: it holds the environment) and judges six static rules, no time:
+(`make -pRrq :`, nothing runs, never printed: it holds the environment) and judges seven static rules, no time:
 V1 names (a required verb missing, a synonym of `check` defined, a goal of the project whose recipe runs what a kit goal
 runs: `retire: <goal> -> <kit goal>`, kept by a `<goal>: <reason>` row of config/goal-keep.list), V2 shape (no recipe on a verb outside a managed file;
 `check` is `kit-verbs` plus CHECK_EXTRA; the `check-full` tier line; `e2e` only in the e2e module; no `.WAIT` below make 4.4),
 V3 reach (`check` reaches no other verb, no `check-<scope>`, no docker goal; one make builds each target: a check-select target
 reaches no other and no gate item, and no recipe is reached by two of the gate's makes), V4 stack paths (a project map row does not hide a stack's tests), V5 lists
 (heavy_targets, light_targets, docker_targets name no verb), V6 orphans (a map row, an `@every` line or a list names a target
-the database lacks; CHECK_DOCKER with no check-docker rule). A refusal prints `file:line` and exits 1. A file whose first
+the database lacks; CHECK_DOCKER with no check-docker rule), V7 docker reach (FB-1274: a map target or `@every` goal whose recipe runs
+`docker`/`docker-compose` as a command word and that docker_targets does not name; the pass line keeps its text, `6 rules hold`). A refusal prints `file:line` and exits 1. A file whose first
 line carries another tool's managed header is not the project's to edit: its names are one `finding:` line, exit 0.
 Exit: 0 holds, 1 refused, 2 the database or a map could not be read. `--retire` prints the retire hits as JSON and judges
 nothing (the update menu reads it). Stdlib only, python3 >= 3.9, POSIX."""
@@ -44,6 +45,8 @@ NEXT = {
     "V4": "next: name the stack's target in the row (`<glob> <pack target> <yours>`), or delete the row: the pack's rows then apply",
     "V5": "next: delete the verb from the list in .devkit/config.env (the answers file), then `devkit update --apply`",
     "V6": "next: define the target, delete the entry, or add the seed lines of the verb",
+    "V7": "next: devkit update --apply --data docker_targets=<the current list>,<the target above> "
+          "(never edit the answers file by hand: copier then renders nothing)",
 }
 HEADER = re.compile(r"managed by (\S+)")
 ORIGIN = re.compile(r"^# makefile \(from '([^']+)', line (\d+)\)$")
@@ -227,6 +230,11 @@ def runs(line: str) -> list[str]:
     return found
 
 
+def docker_word(line: str) -> str:
+    """The docker command a recipe line runs as a command word (`docker`, `docker-compose`), else "": an `echo docker` is no hit."""
+    return next((words[0] for words in commands(line) if words[0] in ("docker", "docker-compose")), "")
+
+
 def keep_rows() -> tuple[dict[str, str], list[str]]:
     """config/goal-keep.list: ({goal: reason}, refusals). A row with no reason is refused with its line number and keeps nothing."""
     keep, refused = {}, []
@@ -405,6 +413,26 @@ def v6(db: Database, root: Path, cs) -> list[str]:
     return out
 
 
+def v7(db: Database, root: Path, cs) -> list[str]:
+    """FB-1274, docker reach: a check-map target (a row's, or an `@every` line's) whose recipe runs docker and that docker_targets
+    does not name runs in the light tier with docker fenced, red on a fresh store: refuse it before it runs."""
+    names = cs.csv_names(root, "KIT_DOCKER_TARGETS")
+    seen: list[str] = []
+    for row in cs.load_rows(root, []):
+        seen += row.targets
+    for path in cs.map_files(root, []):
+        for raw in cs.read(path).splitlines():
+            words = raw.split("#", 1)[0].split()
+            seen += words[1:] if words[:1] == ["@every"] else []
+    out = []
+    for name in dict.fromkeys(seen):
+        rule = db.rules.get(name)
+        word = next((w for line in (rule.recipe if rule else []) if (w := docker_word(line))), "")
+        if word and not cs.class_match(name, names):
+            out.append(f"{TAG} V7 {where(db, name)}: {name} runs {word} and docker_targets does not name it; the light tier fences docker")
+    return out
+
+
 def findings(db: Database) -> list[str]:
     """One line per foreign-managed file: the names of the vocabulary's shape it owns are that tool's to change."""
     owned: dict[str, list[str]] = {}
@@ -428,7 +456,8 @@ def main() -> int:
     try:
         db = database()
         docker = ["check-docker", *cs.csv_names(root, "KIT_DOCKER_TARGETS")]
-        found = {"V1": v1(db), "V2": v2(db), "V3": v3(db, docker) + once(db, root, cs), "V4": v4(root, cs), "V5": v5(root, cs), "V6": v6(db, root, cs)}
+        found = {"V1": v1(db), "V2": v2(db), "V3": v3(db, docker) + once(db, root, cs), "V4": v4(root, cs), "V5": v5(root, cs), "V6": v6(db, root, cs),
+                 "V7": v7(db, root, cs)}
     except (cs.Stop, Unreadable) as stop:
         print("\n".join(stop.lines) if isinstance(stop, cs.Stop) else stop, file=sys.stderr)
         return 2

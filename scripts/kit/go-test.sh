@@ -26,8 +26,9 @@
 #                              mk/kit-go.mk exports the project Makefile's variable of that name, FB-1193): `//go:build integration`
 #                              runs in check-full with `KIT_GO_TEST_TAGS_FULL = integration` in the Makefile (FB-1141); the full tier
 #                              always carries the tag `slow`
-#          KIT_GO_TEST_RUNNER  a command prefix, word-split, empty by default: it runs before `go test` in every module
-#                              (`KIT_GO_TEST_RUNNER="./wrap.sh"` runs `<repo>/wrap.sh go test ...`); a first word holding a slash and
+#          KIT_GO_TEST_RUNNER  a command prefix, word-split, empty by default: it runs before `go test` in every module of the full
+#                              tier and a whole run (`KIT_GO_TEST_RUNNER="./wrap.sh"` runs `<repo>/wrap.sh go test ...`); the light tier skips it, docker
+#                              is fenced there (FB-1280), and prints one line saying so; a first word holding a slash and
 #                              not absolute is taken from the repo root, a bare word is found on PATH; echoed in the module line
 #          GOTMPDIR            set for each `go test` to <base>/<project>-gotmp-<hash>/ (R-236, FB-960, R-270; <base> is DEVKIT_TMP_BASE,
 #                              else $HOME/Developer/.tmp when $HOME/Developer exists, else ${TMPDIR:-/tmp}): outside any work tree, one
@@ -277,7 +278,10 @@ fi
 # (a slash in it, not absolute) is resolved from the repo root here, once, and passed on absolute
 runner_words=()
 runner_echo=""
-if [ -n "${KIT_GO_TEST_RUNNER:-}" ]; then
+if [ -n "${KIT_GO_TEST_RUNNER:-}" ] && [ "$tier" = light ]; then
+  # FB-1280: the light tier fences docker, and a runner brings a test DB up with it: the runner is a full-tier seam only
+  echo "go-test: KIT_GO_TEST_RUNNER skipped at the light tier (full tier only)"
+elif [ -n "${KIT_GO_TEST_RUNNER:-}" ]; then
   read -r -a runner_words <<<"$KIT_GO_TEST_RUNNER"
   case "${runner_words[0]:-}" in
     /*|"") ;;
