@@ -238,7 +238,13 @@ kit-go-add: ## Add a Go dependency: make kit-go-add PKG=<module>[@version] [DIR=
 	dir="$$GO_ADD_DIR"; \
 	if [ ! -f "$$dir/go.mod" ]; then echo "kit-go-add: no go.mod in $$dir" >&2; exit 1; fi; \
 	command -v go >/dev/null 2>&1 || { echo "kit-go-add: go is not on PATH: install Go" >&2; exit 2; }; \
-	cd "$$dir" && go get "$$GO_ADD_PKG" && go mod tidy && { git diff --stat -- go.mod go.sum || true; }
+	cd "$$dir" && go get "$$GO_ADD_PKG" && go mod tidy || exit $$?; \
+	pkg="$${GO_ADD_PKG%%@*}"; ver="$${GO_ADD_PKG#"$$pkg"}"; \
+	if [ -n "$$pkg" ] && [ "$$ver" != "@none" ]; then case "$$pkg" in -*|.*) ;; *) \
+		awk -v p="$$pkg" '{ m = ""; if ($$1 == "require") m = $$2; else if ($$2 ~ /^v[0-9]/) m = $$1 } m != "" && (p == m || index(p, m "/") == 1) { f = 1 } END { exit !f }' go.mod \
+			|| { echo "kit-go-add: $$GO_ADD_PKG is imported by no package, so tidy dropped it; add it in the lane that imports it" >&2; exit 1; }; ;; \
+	esac; fi; \
+	{ git diff --stat -- go.mod go.sum || true; }
 
 cache-trim: ## Trim Go caches now: cap by last use, stamp ignored
 	@bash scripts/kit/cache-trim.sh --force
