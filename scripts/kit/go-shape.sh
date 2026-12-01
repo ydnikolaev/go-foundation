@@ -7,10 +7,13 @@
 #          tree has no archive on disk, so measuring it made a ceiling for an archive package green in the full tree and red in the lane.
 # Count:   code lines per package (a directory). A line counts when any character on it sits outside a comment: blank lines, `//` lines and
 #          lines wholly inside a /* */ block do not; code with a trailing comment does. `//` or `/*` inside "..." or a `raw string` is text.
-# Bounds:  KIT_GO_ENTRY_LINES (entry package, default 300), KIT_GO_PKG_LINES (any package, default 2000); the environment first, then
+# Bounds:  KIT_GO_ENTRY_LINES (entry package, default 300), KIT_GO_PKG_LINES (any package, default 2000), KIT_GO_FILE_LINES (one file, default 800;
+#          a bound that does not opt the repo in: its `file-lines` measure is advisory until recorded); the environment first, then
 #          .devkit/config.env. config/go-shape.ceiling (project-owned) lists `<pkg> <max lines>`: a listed package may be at most that
 #          (it replaces the default bound for it); a line above the package's size is a finding too (the judge names the number to go down to), so the number only falls.
-# Judge:   the awk below only counts and prints one row per package (`<pkg>\t<entry-lines|pkg-lines>\t<n>\t`); scripts/kit/ratchet.py judges them
+# Judge:   the awk below only counts and prints one row per package (`<pkg>\t<entry-lines|pkg-lines>\t<n>\t`), one per file (`<file>\tfile-lines\t<n>\t`) and
+#          one per package named like a grab-bag (`<pkg>\tpackage-names\t1\t`: util, utils, common, helpers, helper, misc, base, shared, lib; standards/package-design.md
+#          section 4); scripts/kit/ratchet.py judges them
 #          (standards/ratchet.md): the bounds, the ceiling file, the lowering prompt, and the base check of config/go-shape.ceiling on every run.
 #          KIT_GO_CEILING=write records the file from today's counts (a line per package over its bound; refuses one that exists), KIT_GO_CEILING=new
 #          is `record --new-only` (a measure the file lacks; make kit-go-baseline picks the one that fits).
@@ -54,6 +57,8 @@ entry_bound="$(bound KIT_GO_ENTRY_LINES 300)"; rc=$?
 pkg_bound="$(bound KIT_GO_PKG_LINES 2000)"; rc=$?
 [ "$rc" -eq 1 ] && exit 2
 [ "$rc" -eq 3 ] && optin=1
+file_bound="$(bound KIT_GO_FILE_LINES 800)"; rc=$?  # a set file bound does not opt in (LR-5 finding 10): `file-lines` is a new measure, advisory until recorded
+[ "$rc" -eq 1 ] && exit 2
 
 rows="$(
   while IFS= read -r -d '' f; do
@@ -108,20 +113,25 @@ rows="$(
     {
       f = $0; d = f; sub(/\/[^\/]*$/, "", d); if (d == f) d = "."
       count(f)
+      printf "%s\tfile-lines\t%d\t\n", f, cnt
       if (!(d in size)) { order[++np] = d; size[d] = 0; main[d] = 0 }
       size[d] += cnt
       if (ismain) main[d] = 1
     }
     END {
+      n = split("util utils common helpers helper misc base shared lib", grab, " ")
+      for (j = 1; j <= n; j++) bad[grab[j]] = 1
       for (j = 1; j <= np; j++) {
         p = order[j]
         printf "%s\t%s\t%d\t\n", p, (main[p] || isentry(p)) ? "entry-lines" : "pkg-lines", size[p]
+        b = p; sub(/^.*\//, "", b)
+        if (b in bad) printf "%s\tpackage-names\t1\t\n", p
       }
     }
   '
 )"
 
-common=(--tag kit-go-shape --file "$CEILING" --bound "entry-lines=$entry_bound" --bound "pkg-lines=$pkg_bound")
+common=(--tag kit-go-shape --file "$CEILING" --bound "entry-lines=$entry_bound" --bound "pkg-lines=$pkg_bound" --bound "file-lines=$file_bound")
 case "${KIT_GO_CEILING:-}" in
   write) printf '%s' "$rows" | KIT_CEILING_TOOL="go-shape.sh" python3 "$here/ratchet.py" record "${common[@]}"; exit $? ;;
   new) printf '%s' "$rows" | KIT_CEILING_TOOL="go-shape.sh" python3 "$here/ratchet.py" record --new-only "${common[@]}"; exit $? ;;

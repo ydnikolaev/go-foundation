@@ -8,11 +8,11 @@ Three measures per test file, each a count of sites, by stack (a Go `_test.go`; 
 
     world-build   Go: a spawn literal `"go", "build"`, `"go", "install"` or `"go", "test", "-c"` outside `TestMain`
     world-repo    Go: `"git", "init"` or `"git", "clone"` outside `TestMain`; Python: a literal argv or shell string of `git init`,
-                  `git clone`, `copier copy` or `copier update` in a test function or a fixture not `scope="session"` or `"package"`;
-                  TS and JS: such a literal in a test file
+                  `git clone`, `copier copy` or `copier update`, or a `kit_git.repo(` call (a clone of a repo per case; FB-1449), in a
+                  test function or a fixture not `scope="session"` or `"package"`; TS and JS: such a literal in a test file
     world-tmp     Go: `.TempDir()`, `os.MkdirTemp(` or `ioutil.TempDir(` outside `TestMain`; Python: a test function or such a fixture
-                  taking `tmp_path` or `tmpdir`, or calling `tempfile.mkdtemp`, `mkstemp`, `TemporaryDirectory`, `NamedTemporaryFile` or
-                  `tmp_path_factory.mktemp`; TS and JS: `mkdtemp(` or `mkdtempSync(`
+                  taking `tmp_path` or `tmpdir`, or calling `tempfile.mkdtemp`, `mkstemp`, `TemporaryDirectory`, `NamedTemporaryFile`,
+                  `tmp_path_factory.mktemp` or `shutil.copytree` (a per-case copy of a tree; FB-1449); TS and JS: `mkdtemp(` or `mkdtempSync(`
 
 It judges the change, not the tree: only a test file the change touches is read (the files changed since the base, `git diff
 --name-status -M <base>` plus the untracked ones), and a measure counted at the head above its count at the base (0 for a new file) is red. The
@@ -49,6 +49,8 @@ SHELL_RE = re.compile(r"(?:^|[;&|])[ \t]*(?:git[ \t]+(?:init|clone)|copier[ \t]+
 ARGV_PAIRS = {("git", "init"), ("git", "clone"), ("copier", "copy"), ("copier", "update")}
 PY_TMP_CALLS = {"mkdtemp", "mkstemp", "TemporaryDirectory", "NamedTemporaryFile"}
 PY_TMP_ARGS = ("tmp_path", "tmpdir")
+PY_COPY_CALLS = {"copytree"}  # a per-case copy of a tree from a session source onto the disk (shutil.copytree, or copytree imported by name)
+PY_GIT_FIXTURE = "kit_git"  # `kit_git.repo(files)` hands each test its own clone of a repo: the repo is built once, the clone is made per case
 PY_KEEP_SCOPES = ("session", "package")
 
 GO_BUILD_RE = re.compile(r'"go"\s*,\s*"(?:build|install)"|"go"\s*,\s*"test"\s*,\s*"-c"')
@@ -220,9 +222,12 @@ def per_test(fn: ast.AST) -> bool:
 
 def py_sites(fn: ast.AST, docs: set, out: dict) -> None:
     args = fn.args
+    fixtures = set()  # the names the test or fixture binds to the kit_git fixture: its parameter
     for arg in [*args.posonlyargs, *args.args, *args.kwonlyargs]:
         if arg.arg in PY_TMP_ARGS:
             out["world-tmp"].add((arg.lineno, arg.col_offset))
+        if arg.arg == PY_GIT_FIXTURE:
+            fixtures.add(arg.arg)
     said = set()  # a string an assertion compares or passes to `assert*` names a command, it does not run one
     for node in ast.walk(fn):
         if isinstance(node, ast.Compare) or (isinstance(node, ast.Call) and getattr(node.func, "attr", getattr(node.func, "id", "")).startswith("assert")):
@@ -237,11 +242,14 @@ def py_sites(fn: ast.AST, docs: set, out: dict) -> None:
                 out["world-repo"].add((node.lineno, node.col_offset))
         elif isinstance(node, ast.Call):
             f = node.func
-            tmp = (isinstance(f, ast.Name) and f.id in PY_TMP_CALLS) or (
+            tmp = (isinstance(f, ast.Name) and f.id in (PY_TMP_CALLS | PY_COPY_CALLS)) or (
                 isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and (
-                    (f.value.id == "tempfile" and f.attr in PY_TMP_CALLS) or (f.value.id == "tmp_path_factory" and f.attr == "mktemp")))
+                    (f.value.id == "tempfile" and f.attr in PY_TMP_CALLS) or (f.value.id == "tmp_path_factory" and f.attr == "mktemp")
+                    or (f.value.id == "shutil" and f.attr in PY_COPY_CALLS)))
             if tmp:
                 out["world-tmp"].add((node.lineno, node.col_offset))
+            if isinstance(f, ast.Attribute) and f.attr == "repo" and isinstance(f.value, ast.Name) and f.value.id in fixtures:
+                out["world-repo"].add((node.lineno, node.col_offset))
 
 
 def scan_python(text: str) -> dict:

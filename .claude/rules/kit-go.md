@@ -2,6 +2,7 @@
 # Go idiom
 - Errors: wrap with `%w`; log or return, never both; map typed errors at the boundary; no swallowed error. [kit-go-lint]
 - `context.Context` is the first parameter; no goroutine without an owner that stops it. ~
+- Adding to a package, cutting or naming one: `~/.devkit/current/standards/package-design.md`. ~
 - Stdlib first; `log/slog` for logs. ~
 - Tests: table-driven per package; no `//nolint`. [kit-go-lint,kit-go-grep]
 - Tests hermetic (`~/.devkit/current/standards/testing.md`): `t.Setenv`, an injected clock; wait on a condition, never `time.Sleep`. [kit-go-grep]

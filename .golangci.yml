@@ -1,6 +1,6 @@
 # managed by devkit — do not edit; fix upstream in ~/Developer/projects/devkit
 # The go module's lint baseline (R-214, FB-724), run by `make kit-go-lint` (part of `make check`) with golangci-lint v2.
-# Only the four linters R-214 and FB-942 name; the exemption is a `//nolint:<linter> // <why>` on the line, which nolintlint polices.
+# Only the six linters R-214, FB-942 and code-quality D-1 name (funlen and dupl at the framework's own settings: a repo tunes them in .golangci.project.yml); the exemption is a `//nolint:<linter> // <why>` on the line, which nolintlint polices.
 # A repo's own extra linters go in .golangci.project.yml (project-owned, run from its own mk/<area>.mk fragment): golangci-lint reads one config per run.
 # Uncapped (FB-748): a finding count needs every finding, not the first 3 per linter (config/go-lint.ceiling, standards/adopt.md#go-baseline).
 version: "2"
@@ -14,6 +14,8 @@ linters:
     - wrapcheck # an error from another package is wrapped before it is returned
     - nolintlint # a //nolint names its linter, says why, and is still needed
     - govet # what `go vet` reports (copylocks, printf, lostcancel, ...): the default analyzer set, in a _test.go too (FB-942)
+    - funlen # a function over the framework's length (#small-functions); a `new` measure of config/go-lint.ceiling, advisory until recorded
+    - dupl # a copied block of tokens (#no-duplication); a `new` measure of config/go-lint.ceiling, advisory until recorded
   settings:
     nolintlint:
       require-explanation: true

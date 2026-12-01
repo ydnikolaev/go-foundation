@@ -56,13 +56,15 @@ MEASURES = {
     "pkg-lines": Measure("size-budget", CODE_SHAPE, "lines", True, "none", "package", "KIT_GO_PKG_LINES", 2000),
     "file-lines": Measure("size-budget", CODE_SHAPE, "lines", True, "none", "file"),
     "func-lines": Measure(None, None, "lines", True, "none", "function"),
-    "package-names": Measure(None, None, "names", False, "none", "package"),
+    "package-names": Measure("package-names", CODE_SHAPE, "names", False, "none", "package"),
     "dup": Measure(None, None, "duplicates", False, "none"),
-    "dupl": Measure(None, None, "findings", False, "dir"),
-    "funlen": Measure(None, None, "findings", False, "dir"),
+    "dupl": Measure("no-duplication", CODE_SHAPE, "findings", False, "dir"),
+    "funlen": Measure("small-functions", CODE_SHAPE, "findings", False, "dir"),
     "ruff": Measure(None, None, "findings", False, "dir"),
 }
-for _name in ("typecheck", "wrapcheck", "errorlint", "govet", "nolintlint", "nolint", "sleep", "count"):
+for _name in ("wrapcheck", "errorlint", "govet", "nolintlint"):  # the four baseline linters: a finding names #lint-clean
+    MEASURES[_name] = Measure("lint-clean", CODE_SHAPE, "findings", False, "dir")
+for _name in ("typecheck", "nolint", "sleep", "count"):
     MEASURES[_name] = Measure(None, None, "findings", False, "dir")
 UNKNOWN = Measure(None, None, "findings", False, "dir")  # a linter a project adds: a count measure, folded by directory, always enforced
 NEVER_BASELINED = "typecheck"
@@ -83,9 +85,9 @@ class FileRow:
 
 
 FILES = {
-    "config/go-shape.ceiling": FileRow(("entry-lines", "pkg-lines"), (), GO_NEXT, "scripts/kit/go-shape.sh",
+    "config/go-shape.ceiling": FileRow(("entry-lines", "pkg-lines"), ("file-lines", "package-names"), GO_NEXT, "scripts/kit/go-shape.sh",
                                        ("entry-lines", "pkg-lines"), "`<pkg> <max lines>`"),
-    "config/go-lint.ceiling": FileRow(("wrapcheck", "errorlint", "govet", "nolintlint", "typecheck"), (), GO_NEXT,
+    "config/go-lint.ceiling": FileRow(("wrapcheck", "errorlint", "govet", "nolintlint", "typecheck"), ("funlen", "dupl"), GO_NEXT,
                                       "scripts/kit/go-shape.sh", (), "`<pkg> <check> <max>`"),
     "config/go-grep.ceiling": FileRow(("nolint", "sleep", "count"), (), GO_NEXT, "scripts/kit/go-shape.sh", (), "`<pkg> <check> <max>`"),
     "config/quality.ceiling": FileRow((), ("pkg-lines", "file-lines", "func-lines", "package-names", "ruff"), QUALITY_NEXT, None),
@@ -222,7 +224,8 @@ def read_rows(text: str) -> dict:
             raise Usage(f"a row is `<place>\\t<measure>\\t<amount>\\t<text>`: {line[:80]!r}")
         key = keys.setdefault((fold_place(name, place), name), Key())
         key.amount += amount
-        key.texts.append(body)
+        if body:  # a producer that has no line to show (go-shape.sh's rows) leaves the text empty
+            key.texts.append(body)
     return keys
 
 
@@ -482,9 +485,9 @@ def judge(host: Host, a: argparse.Namespace, keys: dict, base: Baseline, twos: l
             if name == NEVER_BASELINED and n:
                 lines = key.texts + [f"{tag}: {place} {name} {n}: a build error is never baselined; fix it"]
             elif n > limit:
-                lines = key.texts + [f"{tag}: {place} {name} {n} > {limit}: a new finding; fix it (a raise is a hand edit of {file})"]
+                lines = key.texts + [f"{tag}: {place} {name} {n} > {limit}: a new finding; fix it (a raise is a hand edit of {file}){suffix(mm)}"]
             elif limit > n:
-                lines = [f"{tag}: {place} {name} ceiling {limit} > count {n}: lower it to {n} (edit {file}: {place} {name} {n})"]
+                lines = [f"{tag}: {place} {name} ceiling {limit} > count {n}: lower it to {n} (edit {file}: {place} {name} {n}){suffix(mm)}"]
         if not lines:
             continue
         if enforced(name, row, have):
@@ -503,6 +506,8 @@ def judged_keys(a: argparse.Namespace, keys: dict, base: Baseline, twos: list, r
     have = recorded(base, row)
     listed, _ = resolve_listed(base, keys, twos)
     seen = {k for k in set(keys) | set(listed) if (not a.places or in_places(k[0], a.places)) and enforced(k[1], row, have)}
+    if row.two:  # a size file counts its packages: the file keys and the names it records too (MEASURES-GO) do not change the summary
+        seen = {k for k in seen if measure_of(k[1]).noun == "package" and measure_of(k[1]).bounded}
     with_rows = [k for k in seen if k in keys]
     names = {k[1] for k in seen} or set(row.joined)
     bounded = bool(names) and all(measure_of(n).bounded for n in names)

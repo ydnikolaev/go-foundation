@@ -121,7 +121,9 @@ kit-go-fmt: ## gofmt -w every tracked .go file (not testdata, vendor, _x or .x)
 # prints absolute paths, the lines become `<path>\t<linter>\t<line>` and scripts/kit/ratchet.py judges them once, per package and linter
 # (standards/ratchet.md). A narrowed run (the light tier with KIT_CHECK_PATHS) hands it `--places`, the places it linted (LR-6 (2)): a listed key of a package
 # not linted is not judged, and its base check is the kit-go-ratchet item's, never narrowed.
-# Any non-zero exit of the tool is then a failure to run (exit 2), never judged. Without the file every finding is red, as before.
+# Any non-zero exit of the tool is then a failure to run (exit 2), never judged. Without the file the run goes through the same judge with an
+# empty baseline (`--allow-missing`): the four baseline linters are red as before, and funlen and dupl, `new` measures, print their advisory
+# with `next: make kit-go-baseline` and exit 0 (DK-348); a red run ends with a pointer to standards/adopt.md#go-baseline.
 # A build error prints as `<path>:1: : # <pkg>` and the linter `(typecheck)` ends the line after it, so a line with no linter takes the
 # first following line that ends in one (else `unknown`).
 kit-go-lint: ## gofmt, go mod tidy (offline first; a module missing from the cache is fetched once) and the golangci-lint v2 baseline (.golangci.yml: govet, errorlint, wrapcheck, nolintlint) in every go.mod dir, the changed packages in a light run; config/go-lint.ceiling counts old findings
@@ -182,10 +184,8 @@ kit-go-lint: ## gofmt, go mod tidy (offline first; a module missing from the cac
 	[ -f .golangci.yml ] || { echo "kit-go-lint: .golangci.yml is missing: run devkit update --apply" >&2; exit 2; }; \
 	cfg="$(CURDIR)/.golangci.yml"; \
 	GOFLAGS="$${GOFLAGS:+$$GOFLAGS }-trimpath"; export GOFLAGS; \
-	ceil=""; if [ -f config/go-lint.ceiling ] || [ -n "$$KIT_GO_CEILING" ]; then ceil=1; fi; \
 	top="$$(git rev-parse --show-toplevel 2>/dev/null || pwd)"; found=.artifacts/tmp/go-lint-findings.tsv; \
-	if [ -n "$$ceil" ]; then mkdir -p .artifacts/tmp; : > "$$found"; fi; \
-	rc=0; \
+	mkdir -p .artifacts/tmp; : > "$$found"; \
 	for dir in $$(printf '%s\n' "$$targets" | cut -f1 | sort -u); do \
 		args=""; \
 		for a in $$(printf '%s\n' "$$targets" | awk -F'\t' -v d="$$dir" '$$1 == d { print $$2 }'); do \
@@ -193,27 +193,23 @@ kit-go-lint: ## gofmt, go mod tidy (offline first; a module missing from the cac
 		done; \
 		[ -n "$$args" ] || continue; \
 		echo "kit-go-lint: $$dir"; \
-		if [ -z "$$ceil" ]; then \
-			(cd "$$dir" && "$$bin" run --allow-serial-runners --config "$$cfg" $$args) || rc=1; \
-		else \
-			o="$$(cd "$$dir" && "$$bin" run --allow-serial-runners --config "$$cfg" --issues-exit-code=0 --path-mode abs --output.text.print-issued-lines=false $$args)"; r=$$?; \
-			if [ "$$r" -ne 0 ]; then echo "kit-go-lint: $$bin exited $$r in $$dir: a tool failure, not judged" >&2; if [ -n "$$o" ]; then printf '%s\n' "$$o" >&2; fi; exit 2; fi; \
-			printf '%s\n' "$$o" | awk -v t1="$(CURDIR)" -v t2="$$top" -v t3="$$(pwd -P)" -v t4="$$(pwd)" 'function rel(p,  k, t) { for (k = 1; k <= 4; k++) { t = tp[k]; if (t != "" && index(p, t "/") == 1) return substr(p, length(t) + 2) } return p } function emit() { if (have) printf "%s\t%s\t%s\n", r, (l == "" ? "unknown" : l), r rest; have = 0 } BEGIN { tp[1] = t1; tp[2] = t2; tp[3] = t3; tp[4] = t4 } /^\// { emit(); if (!match($$0, /^[^:]+:[0-9]+/)) next; f = substr($$0, 1, index(substr($$0, 1, RLENGTH), ":") - 1); r = rel(f); rest = substr($$0, length(f) + 1); l = ""; if (match($$0, /\([A-Za-z0-9_-]+\)$$/)) l = substr($$0, RSTART + 1, RLENGTH - 2); have = 1; next } have && l == "" && match($$0, /\([A-Za-z0-9_-]+\)$$/) { l = substr($$0, RSTART + 1, RLENGTH - 2) } END { emit() }' >> "$$found"; \
-		fi; \
+		o="$$(cd "$$dir" && "$$bin" run --allow-serial-runners --config "$$cfg" --issues-exit-code=0 --path-mode abs --output.text.print-issued-lines=false $$args)"; r=$$?; \
+		if [ "$$r" -ne 0 ]; then echo "kit-go-lint: $$bin exited $$r in $$dir: a tool failure, not judged" >&2; if [ -n "$$o" ]; then printf '%s\n' "$$o" >&2; fi; exit 2; fi; \
+		printf '%s\n' "$$o" | awk -v t1="$(CURDIR)" -v t2="$$top" -v t3="$$(pwd -P)" -v t4="$$(pwd)" 'function rel(p,  k, t) { for (k = 1; k <= 4; k++) { t = tp[k]; if (t != "" && index(p, t "/") == 1) return substr(p, length(t) + 2) } return p } function emit() { if (have) printf "%s\t%s\t%s\n", r, (l == "" ? "unknown" : l), r rest; have = 0 } BEGIN { tp[1] = t1; tp[2] = t2; tp[3] = t3; tp[4] = t4 } /^\// { emit(); if (!match($$0, /^[^:]+:[0-9]+/)) next; f = substr($$0, 1, index(substr($$0, 1, RLENGTH), ":") - 1); r = rel(f); rest = substr($$0, length(f) + 1); l = ""; if (match($$0, /\([A-Za-z0-9_-]+\)$$/)) l = substr($$0, RSTART + 1, RLENGTH - 2); have = 1; next } have && l == "" && match($$0, /\([A-Za-z0-9_-]+\)$$/) { l = substr($$0, RSTART + 1, RLENGTH - 2) } END { emit() }' >> "$$found"; \
 	done; \
-	if [ -n "$$ceil" ]; then \
-		export KIT_CEILING_TOOL="$$(printf '%s\n' "$$ver" | sed -n 1p)"; \
-		case "$$KIT_GO_CEILING" in \
-		write) python3 scripts/kit/ratchet.py record --tag kit-go-lint --file config/go-lint.ceiling < "$$found"; exit $$? ;; \
-		new) python3 scripts/kit/ratchet.py record --new-only --tag kit-go-lint --file config/go-lint.ceiling < "$$found"; exit $$? ;; \
-		esac; \
-		if [ -n "$$narrow" ]; then \
-			places="$$(printf '%s\n' "$$targets" | awk -F'\t' '{ o = $$1; a = $$2; if (a == "./...") p = (o == "." ? "./..." : o "/..."); else if (a == ".") p = o; else { r = substr(a, 3); p = (o == "." ? r : o "/" r) } print p }')"; \
-			python3 scripts/kit/ratchet.py check --tag kit-go-lint --file config/go-lint.ceiling --no-base --places $$places < "$$found"; exit $$?; \
-		fi; \
-		python3 scripts/kit/ratchet.py check --tag kit-go-lint --file config/go-lint.ceiling --no-base < "$$found"; exit $$?; fi; \
-	if [ "$$rc" -ne 0 ]; then echo "kit-go-lint: adopting with old findings? standards/adopt.md#go-baseline" >&2; fi; \
-	exit $$rc
+	export KIT_CEILING_TOOL="$$(printf '%s\n' "$$ver" | sed -n 1p)"; \
+	case "$$KIT_GO_CEILING" in \
+	write) python3 scripts/kit/ratchet.py record --tag kit-go-lint --file config/go-lint.ceiling < "$$found"; exit $$? ;; \
+	new) python3 scripts/kit/ratchet.py record --new-only --tag kit-go-lint --file config/go-lint.ceiling < "$$found"; exit $$? ;; \
+	esac; \
+	if [ -n "$$narrow" ]; then \
+		places="$$(printf '%s\n' "$$targets" | awk -F'\t' '{ o = $$1; a = $$2; if (a == "./...") p = (o == "." ? "./..." : o "/..."); else if (a == ".") p = o; else { r = substr(a, 3); p = (o == "." ? r : o "/" r) } print p }')"; \
+		python3 scripts/kit/ratchet.py check --tag kit-go-lint --file config/go-lint.ceiling --allow-missing --no-base --places $$places < "$$found"; r=$$?; \
+	else \
+		python3 scripts/kit/ratchet.py check --tag kit-go-lint --file config/go-lint.ceiling --allow-missing --no-base < "$$found"; r=$$?; \
+	fi; \
+	if [ "$$r" -eq 1 ] && [ ! -f config/go-lint.ceiling ]; then echo "kit-go-lint: adopting with old findings? standards/adopt.md#go-baseline" >&2; fi; \
+	exit $$r
 
 kit-go-grep: ## Refuse //nolint and time.Sleep in _test.go files (whole tree); config/go-grep.ceiling counts old ones
 	@bash scripts/kit/go-test-grep.sh
