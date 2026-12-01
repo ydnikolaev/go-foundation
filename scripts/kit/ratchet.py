@@ -609,6 +609,11 @@ def refuse_typecheck(a: argparse.Namespace, keys: dict, err: list) -> bool:
     return True
 
 
+def produced(row: FileRow, keys: dict) -> set:
+    """The measures a record pass measured: the file row's `new` ones (the producer ran them all, a clean one at zero) and any a row names."""
+    return set(row.new) | {k[1] for k in keys}
+
+
 def cmd_record(a: argparse.Namespace, host: Host, stdin: str, out: list, err: list) -> int:
     row = file_row(a.file)
     twos = list(row.two) + ([a.measure] if a.measure and a.measure not in row.two else [])
@@ -622,7 +627,7 @@ def cmd_record(a: argparse.Namespace, host: Host, stdin: str, out: list, err: li
         return 1
     todo = recordable(keys, bounds, a.tag)
     if existing is None:
-        names = sorted(set(row.joined) | {k[1] for k in keys})
+        names = sorted(set(row.joined) | produced(row, keys))
         rev = (host.git("rev-parse", "--short", "HEAD") or "none").strip() or "none"
         tool = host.env.get("KIT_CEILING_TOOL") or a.tag
         body = [line_for(p, m, v.amount, twos) for (p, m), v in todo.items()]
@@ -635,7 +640,7 @@ def cmd_record(a: argparse.Namespace, host: Host, stdin: str, out: list, err: li
         return 0
     base = parse_baseline(existing)
     have = recorded(base, row)
-    added = sorted({m for (_, m) in keys if m in row.new and m not in have})
+    added = sorted(m for m in produced(row, keys) if m in row.new and m not in have)
     if not added:
         out.append(f"{a.tag}: {a.file}: nothing new to record")
         return 0
