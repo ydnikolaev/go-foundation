@@ -200,7 +200,8 @@ def scan_ts(text: str) -> dict:
 
 
 def fixture_scope(fn: ast.AST) -> "str | None":
-    """The scope a `@pytest.fixture` or `@fixture` decorator of `fn` gives (`function` when none is named), None when `fn` is no fixture."""
+    """The scope a `@fixture` decorator of `fn` gives, bare or as a module's attribute (`function` when none is named), None when
+    `fn` is no fixture."""
     for dec in fn.decorator_list:
         target = dec.func if isinstance(dec, ast.Call) else dec
         if not ((isinstance(target, ast.Name) and target.id == "fixture") or (isinstance(target, ast.Attribute) and target.attr == "fixture")):
@@ -431,6 +432,7 @@ def base_records(host, sha: str, file: str) -> list:
 def load_ratchet():
     """ratchet.py beside this file, loaded by path: the base rule and the git host are its own."""
     here = os.path.dirname(os.path.abspath(__file__))
+    sys.dont_write_bytecode = True  # a by-path load writes no __pycache__ in scripts/kit/ (check-verbs.py's rule)
     spec = importlib.util.spec_from_file_location("kit_ratchet", os.path.join(here, "ratchet.py"))
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module  # a dataclass reads its module while it is built
