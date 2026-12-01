@@ -1,1 +1,2 @@
 # Project-owned: `<pkg> <max code lines>`. Empty: every package is within the default bounds (entry 300, any 2000) at v0.12.0.
+# measures: entry-lines pkg-lines file-lines

@@ -1,0 +1,11 @@
+# kit-go-lint ceiling: written 2026-12-01 at 5d4c0ab by golangci-lint has version 2.15.0 built with go1.27.2 from 25c5369 on 2026-10-16T10:51:54Z; a line is `<pkg> <check> <max>`.
+# A line only goes down: a fixed finding lowers its line (ratchet.py lower); a raise is a hand edit ending `# raise: <why>`. standards/ratchet.md#adopt
+# measures: errorlint funlen govet nolintlint typecheck wrapcheck
+units/adoption funlen 1
+units/agentdocs funlen 2
+units/cron funlen 2
+units/edit-coalescer funlen 3
+units/moderation funlen 1
+units/testdb funlen 3
+units/tiptap funlen 2
+units/tplfields funlen 1

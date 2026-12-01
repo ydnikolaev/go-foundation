@@ -1,0 +1,3 @@
+# kit-go-grep ceiling: written 2026-12-01 at 5d4c0ab by go-test-grep.sh; a line is `<pkg> <check> <max>`.
+# A line only goes down: a fixed finding lowers its line (ratchet.py lower); a raise is a hand edit ending `# raise: <why>`. standards/ratchet.md#adopt
+# measures: count nolint sleep
