@@ -20,11 +20,13 @@ base is ratchet.py's `resolve_base`: KIT_RATCHET_BASE, else `git merge-base HEAD
 judged against its old path's counts at the base; a copy, or a rename git does not pair, is a new file. An untouched file is never read, so a
 site that is there today never reds a check and each change can only keep or lower the count: no baseline file.
 
-An exception record lets a refused file through, as devkit's own replace-check R5 does (R-317): at the base, read by `git grep` and `git show`
-(so a diff cannot add its own), a file has exactly one live ruling under docs/rulings (`R-<n>.md`) whose front matter holds `exception:` the
-file's literal repo path, `status: ruled`, `by: cto` or `owner`, and a non-empty `## Proof` section; `devkit rec ruling new --exception <file>
---ceiling <N>` writes it, and it is the CTO's. Two live records for one file, or one that lacks a part, stay red and say so. A repo with no
-docs/rulings is judged as before.
+An exception record lets a refused file through, as devkit's own replace-check R5 does (R-317): at the base AND at the trunk's tip (the
+`<trunk>` ref when it exists and is not HEAD's own branch; FB-1460), read by `git grep` and `git show` (so a diff cannot add its own: a record
+on the trunk tip cannot come from the diff under judgement, and a record on HEAD only never counts), a file has exactly one live ruling under
+docs/rulings (`R-<n>.md`) whose front matter holds `exception:` the file's literal repo path, `status: ruled`, `by: cto` or `owner`, and a
+non-empty `## Proof` section; `devkit rec ruling new --exception <file> --ceiling <N>` writes it, and it is the CTO's. The one-live-record rule
+holds within each point; a file with records at both points is judged by the trunk tip's (it is newer). Two live records for one file at a
+point, or one that lacks a part, stay red and say so. A repo with no docs/rulings is judged as before.
 
 Exit 0 green, no base (`test-grep: base: none`) or nothing changed, 1 a finding."""
 from __future__ import annotations
@@ -349,11 +351,16 @@ def judge(files: list, read_head, read_base) -> list:
     return out
 
 
-def finding_lines(found: tuple) -> list:
+def counts_rule(trunk: str, sha: str) -> str:
+    """Where an exception record counts: the refusal and not-accepted lines say it."""
+    return f"the record counts once it is on {trunk} (its tip) or at the base {sha[:12]}; a record on this branch only does not count"
+
+
+def finding_lines(found: tuple, rule: str = "") -> list:
     path, measure, was, now, sites = found
     stack = stack_of(path) or "go"
     tail = KIT_FS if stack == "python" and measure == "world-tmp" else ""
-    way = f"; or an exception record: devkit rec ruling new --exception {path} --ceiling <N> (the CTO's)"
+    way = f"; or an exception record: devkit rec ruling new --exception {path} --ceiling <N> (the CTO's)" + (f"; {rule}" if rule else "")
     head = (f"test-grep: {path}: {measure} {was} -> {now}: builds its own world per test; take the shared world "
             f"({PAGES[stack]}, R-317){tail}{way}")
     return [head] + [f"{path}:{no}" for no in sites]
@@ -429,6 +436,29 @@ def base_records(host, sha: str, file: str) -> list:
     return [(p, host.git("show", f"{sha}:{p}") or "") for p in paths]
 
 
+def point_verdict(host, file: str, sha: str, tip: "str | None", trunk: str) -> "tuple[str | None, str, str]":
+    """(record id, why, where) of `file`: the trunk tip's verdict when a record there names the file (it is newer), else the base's. `where`
+    names the point a refusal was read at."""
+    if tip and tip != sha:
+        rid, why = exception_verdict(file, base_records(host, tip, file))
+        if rid or why:
+            return rid, why, f"{tip[:12]} ({trunk} tip)"
+    rid, why = exception_verdict(file, base_records(host, sha, file))
+    return rid, why, sha[:12]
+
+
+def trunk_tip(host, trunk: str) -> "str | None":
+    """The sha of the trunk's tip (`refs/heads/<trunk>`, else `refs/remotes/origin/<trunk>`, as ratchet's base rule picks), None when there is
+    no such ref or it is HEAD's own branch or HEAD itself: a tip that is HEAD's carries the diff's own commits, so it is no point to trust."""
+    head = (host.git("rev-parse", "--verify", "-q", "HEAD^{commit}") or "").strip()
+    own = (host.git("symbolic-ref", "-q", "HEAD") or "").strip()
+    for ref in (f"refs/heads/{trunk}", f"refs/remotes/origin/{trunk}"):
+        tip = (host.git("rev-parse", "--verify", "-q", ref + "^{commit}") or "").strip()
+        if tip:
+            return None if ref == own or tip == head else tip
+    return None
+
+
 def load_ratchet():
     """ratchet.py beside this file, loaded by path: the base rule and the git host are its own."""
     here = os.path.dirname(os.path.abspath(__file__))
@@ -463,23 +493,26 @@ def main(host=None, out=None, err=None) -> int:
     if not found:
         print(f"test-grep: ok ({len(files)} test file(s) judged against {sha[:12]})", file=out)
         return 0
+    trunk = host.knob("KIT_TRUNK") or "main"
+    tip = trunk_tip(host, trunk)
+    rule = counts_rule(trunk, sha)
     ruled: dict = {}
     noted = set()
     red = 0
     for item in found:
         path = item[0]
         if path not in ruled:
-            ruled[path] = exception_verdict(path, base_records(host, sha, path))
+            ruled[path] = point_verdict(host, path, sha, tip, trunk)
             if ruled[path][0]:
                 print(f"test-grep: {path}: let through by {ruled[path][0]}", file=out)
-        rid, why = ruled[path]
+        rid, why, where = ruled[path]
         if rid:
             continue
         red += 1
-        print("\n".join(finding_lines(item)), file=err)
+        print("\n".join(finding_lines(item, rule)), file=err)
         if why and path not in noted:
             noted.add(path)
-            print(f"test-grep: {path}: exception record at {sha[:12]} not accepted: {why}", file=err)
+            print(f"test-grep: {path}: exception record at {where} not accepted: {why}; {rule}", file=err)
     if not red:
         print(f"test-grep: ok ({len(files)} test file(s) judged against {sha[:12]})", file=out)
     return 1 if red else 0
