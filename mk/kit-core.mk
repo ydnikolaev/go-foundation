@@ -10,8 +10,9 @@ CHECK_EXTRA += kit-harness
 CHECK_EXTRA += kit-commands
 CHECK_EXTRA += kit-workflows
 CHECK_EXTRA += kit-test-grep
+CHECK_EXTRA += kit-update-check
 
-.PHONY: kit-check kit-harness kit-commands kit-workflows kit-test-grep
+.PHONY: kit-check kit-harness kit-commands kit-workflows kit-test-grep kit-update-check
 
 kit-check: ## live workaround markers are listed (conflict markers: preflight's git.conflict row)
 	@if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then echo "kit-check: ok (workaround scan skipped: no git work tree)"; exit 0; fi; \
@@ -54,6 +55,15 @@ kit-workflows: ## the project's workflow scripts keep the convention and pass th
 # The base is ratchet.py's: KIT_RATCHET_BASE, else the merge-base with KIT_TRUNK or main.
 kit-test-grep: ## a changed test file builds no more repos, binaries or temp trees per test than at its base (scripts/kit/test-grep.py)
 	@python3 scripts/kit/test-grep.py
+
+# The update check (GUARD, REQ-1): the hand steps this repo owes for the releases it took (the ack steps up to the base tag of its
+# `_commit`; no step check runs, no network, nothing is written). Red while one is unacknowledged, with the line to run. No project
+# is told apart from another here (guard 4). A missing devkit is an error, never a silent skip.
+KIT_UPDATE_NEED_DEVKIT = set -- $(KIT_DEVKIT); command -v "$$1" >/dev/null 2>&1 || { echo "update: devkit not found (KIT_DEVKIT=$(KIT_DEVKIT)) · next: install devkit, or set KIT_DEVKIT" >&2; exit 1; }
+
+kit-update-check: ## the hand steps owed for the releases this repo took (`devkit update --check --owed`); exit 1 while one is open
+	@$(KIT_UPDATE_NEED_DEVKIT); \
+	$(KIT_DEVKIT) update --check --owed
 
 # This project's page of the host overview (`devkit overview`, standards/make.md §7): built first when missing or stale,
 # then opened. OVERVIEW_FLAGS passes more flags (`--no-open` prints the page path only).
