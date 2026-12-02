@@ -20,7 +20,7 @@
 # dry run -n/-q/-t); its make runs in two phases, in the hold or bare: `kit-preflight` (kit-verbs first when a gate goal is
 # asked, then scripts/kit/preflight.py) as a make of its own, and only when it is green the goals (KIT_PREFLIGHT marks that make
 # and every make under it: preflight ran). KIT_ENTRY carries the entries from the level-0 make to the make inside the hold.
-# The first make inside a hold of a gate goal (check, check-full, check-docker, sweep) on make >= 4.4 runs the goals at the
+# The first make inside a hold of a gate goal (check, check-close, check-full, check-docker, check-release, sweep) on make >= 4.4 runs the goals at the
 # grant (`-j$(HEAVY_RUN_CORES) -O -k`; KIT_JOBS marks that make, whose kit-verbs already ran) after phase 1 (and, for
 # check-docker, kit-docker-need); the hold's recipe drops a typed -j and jobserver, so the grant wins.
 # Order-only lines (only when a gate goal is asked: a goal typed by hand keeps its order) keep the seed's order: kit-preflight first, then (check-docker) kit-docker-need, the full gate's items,
@@ -84,8 +84,8 @@ export HEAVY_RUN_CORES := $(if $(kit_heavy),$(kit_cores),2)
 export GOMAXPROCS := $(HEAVY_RUN_CORES)
 endif
 kit_pre44 := $(filter 0.% 1.% 2.% 3.% 4.0 4.0.% 4.1 4.1.% 4.2 4.2.% 4.3 4.3.%,$(MAKE_VERSION))
-kit_grant := $(if $(HEAVY_RUN_SLOT),$(if $(HEAVY_RUN_CORES),$(if $(KIT_JOBS)$(kit_pre44),,$(filter check check-full check-docker sweep,$(MAKECMDGOALS)))))
-kit_gates := $(filter check check-full check-docker sweep,$(MAKECMDGOALS))
+kit_grant := $(if $(HEAVY_RUN_SLOT),$(if $(HEAVY_RUN_CORES),$(if $(KIT_JOBS)$(kit_pre44),,$(filter check check-close check-full check-docker check-release sweep,$(MAKECMDGOALS)))))
+kit_gates := $(filter check check-close check-full check-docker check-release sweep,$(MAKECMDGOALS))
 kit_pf := $(if $(KIT_PREFLIGHT)$(KIT_JOBS),,$(if $(filter 0,$(MAKELEVEL)),$(kit_entry),$(if $(HEAVY_RUN_SLOT),$(filter $(KIT_ENTRY),$(MAKECMDGOALS)))))
 ifneq ($(if $(kit_grant)$(kit_pf),$(wildcard .devkit/config.env)),)
 # Two phases (LR-8): the preflights, one make each, the first red ends the run before any other target starts (a `.WAIT`
