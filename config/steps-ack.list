@@ -4,3 +4,10 @@ v0.19.0/design-workflow: owner 2026-11-26
 v0.20.0/lead-close: agent 2026-11-26
 v0.25.0/load-ports: agent 2026-11-26
 v0.26.0/preflight-rows: owner 2026-11-26
+v0.30.0/build-once-tests: agent 2026-12-02
+v0.32.0/queue-regime: agent 2026-12-02
+v0.33.0/node-shared-modules: agent 2026-12-02
+v0.33.0/pnpm-global-store: agent 2026-12-02
+v0.33.0/old-lane-trees: agent 2026-12-02
+v0.35.0/python-fs-world: agent 2026-12-02
+v0.36.0/update-python-files: agent 2026-12-02
