@@ -229,6 +229,47 @@ def read_rows(text: str) -> dict:
     return keys
 
 
+GENERATED_RE = re.compile(r"^// Code generated .* DO NOT EDIT\.$")  # Go's marker (go/ast.IsGenerated, golangci-lint): nobody may hand-edit the file
+
+
+def is_generated(text: "str | None") -> bool:
+    """FB-1481: a Go source carries the marker on any line before its package clause (a license or doc comment may come first)."""
+    inblock = False
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if inblock:
+            inblock = "*/" not in line
+        elif line.startswith("/*"):
+            inblock = "*/" not in line
+        elif GENERATED_RE.match(line):
+            return True
+        elif re.match(r"package\b", line):
+            return False
+    return False
+
+
+def drop_generated(host: "Host", text: str) -> str:
+    """FB-1481: the producer's rows without the generated Go files: the `file-lines` row of a `.go` place the marker names goes, and its
+    lines come off the `entry-lines` / `pkg-lines` row of its directory, so no baseline records a file nobody may shrink. The one place that
+    decides it; `rank` asks `is_generated` for the files an older baseline already lists."""
+    rows = [line.split("\t", 3) for line in text.splitlines() if line.strip()]
+    gone: dict = {}  # directory -> lines of its generated files
+    kept = []
+    for fields in rows:
+        if len(fields) >= 3 and fields[1] == "file-lines" and fields[0].endswith(".go") and fields[2].isdigit() \
+                and is_generated(host.read(norm_place(fields[0]))):
+            where = norm_place(fields[0]).rpartition("/")[0] or "."
+            gone[where] = gone.get(where, 0) + int(fields[2])
+        else:
+            kept.append(fields)
+    if not gone:
+        return text
+    for fields in kept:
+        if len(fields) >= 3 and fields[1] in ("entry-lines", "pkg-lines") and fields[2].isdigit():
+            fields[2] = str(max(0, int(fields[2]) - gone.get(norm_place(fields[0]), 0)))
+    return "".join("\t".join(fields) + "\n" for fields in kept)
+
+
 def in_places(key: str, places: "list | None") -> bool:
     """Whether a key is inside a narrowed run's places: `<dir>` covers that key, `<dir>/...` every key at or below it."""
     if not places:
@@ -706,6 +747,8 @@ def cmd_rank(a: argparse.Namespace, host: Host, out: list, err: list) -> int:
             continue
         row = file_row(file)
         for (place, name), entry in parse_baseline(text).entries.items():
+            if place.endswith(".go") and is_generated(host.read(place)):  # FB-1481: a line an older baseline holds for a file nobody may shrink
+                continue
             label = name or (row.two[-1] if row.two else "")
             bound = bounds.of(label) if measure_of(label).bounded else None
             score = (entry.max - bound) / bound if bound else float(entry.max)
@@ -796,7 +839,7 @@ def main(argv: "list | None" = None, host: "Host | None" = None, stdin: "str | N
         host = host or Host()
         rows = ""
         if a.verb in ("check", "record", "lower"):
-            rows = sys.stdin.read() if stdin is None else stdin
+            rows = drop_generated(host, sys.stdin.read() if stdin is None else stdin)
         code = {"check": lambda: cmd_check(a, host, rows, out, err), "base": lambda: cmd_base(a, host, out, err),
                 "record": lambda: cmd_record(a, host, rows, out, err), "lower": lambda: cmd_lower(a, host, rows, out, err),
                 "rank": lambda: cmd_rank(a, host, out, err), "status": lambda: cmd_status(a, host, out, err)}[a.verb]()

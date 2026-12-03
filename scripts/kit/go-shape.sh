@@ -7,6 +7,8 @@
 #          tree has no archive on disk, so measuring it made a ceiling for an archive package green in the full tree and red in the lane.
 # Count:   code lines per package (a directory). A line counts when any character on it sits outside a comment: blank lines, `//` lines and
 #          lines wholly inside a /* */ block do not; code with a trailing comment does. `//` or `/*` inside "..." or a `raw string` is text.
+# Generated: a file with `// Code generated ... DO NOT EDIT.` before its package clause nobody may shrink (FB-1481): the awk still prints its rows and
+#          ratchet.py (drop_generated) takes them out, so the baseline and the rank never hold it and its lines leave its package's count.
 # Bounds:  KIT_GO_ENTRY_LINES (entry package, default 300), KIT_GO_PKG_LINES (any package, default 2000), KIT_GO_FILE_LINES (one file, default 800;
 #          a bound that does not opt the repo in: its `file-lines` measure is advisory until recorded); the environment first, then
 #          .devkit/config.env. config/go-shape.ceiling (project-owned) lists `<pkg> <max lines>`: a listed package may be at most that

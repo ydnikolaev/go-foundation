@@ -12,7 +12,7 @@ V3 reach (`check` reaches no other verb, no `check-<scope>`, no docker goal; one
 reaches no other and no gate item, and no recipe is reached by two of the gate's makes), V4 stack paths (a project map row does not hide a stack's tests), V5 lists
 (heavy_targets, light_targets, docker_targets name no verb), V6 orphans (a map row, an `@every` line or a list names a target
 the database lacks; CHECK_DOCKER with no check-docker rule), V7 docker reach (FB-1274: a map target or `@every` goal whose recipe runs
-`docker`/`docker-compose` as a command word and that docker_targets does not name; the pass line keeps its text, `6 rules hold`). A refusal prints `file:line` and exits 1. A file whose first
+`docker`/`docker-compose` as a command word and that docker_targets does not name; a light target whose `make test TESTS=` packages hold a database package by go-test.sh's own rule (FB-1483), all named in one run; the pass line keeps its text, `6 rules hold`). A refusal prints `file:line` and exits 1. A file whose first
 line carries another tool's managed header is not the project's to edit: its names are one `finding:` line, exit 0.
 Exit: 0 holds, 1 refused, 2 the database or a map could not be read. `--retire` prints the retire hits as JSON and judges
 nothing (the update menu reads it). Stdlib only, python3 >= 3.9, POSIX."""
@@ -45,7 +45,7 @@ NEXT = {
     "V4": "next: name the stack's target in the row (`<glob> <pack target> <yours>`), or delete the row: the pack's rows then apply",
     "V5": "next: delete the verb from the list in .devkit/config.env (the answers file), then `devkit update --apply`",
     "V6": "next: define the target, delete the entry, or add the seed lines of the verb",
-    "V7": "next: devkit update --apply --data docker_targets=<the current list>,<the target above> "
+    "V7": "next: devkit update --apply --data docker_targets=<the current list>,<the targets above> "
           "(never edit the answers file by hand: copier then renders nothing)",
 }
 HEADER = re.compile(r"managed by (\S+)")
@@ -413,10 +413,8 @@ def v6(db: Database, root: Path, cs) -> list[str]:
     return out
 
 
-def v7(db: Database, root: Path, cs) -> list[str]:
-    """FB-1274, docker reach: a check-map target (a row's, or an `@every` line's) whose recipe runs docker and that docker_targets
-    does not name runs in the light tier with docker fenced, red on a fresh store: refuse it before it runs."""
-    names = cs.csv_names(root, "KIT_DOCKER_TARGETS")
+def map_targets(root: Path, cs) -> list[str]:
+    """Every target a check-map row or an `@every` line names, once, in map order."""
     seen: list[str] = []
     for row in cs.load_rows(root, []):
         seen += row.targets
@@ -424,13 +422,74 @@ def v7(db: Database, root: Path, cs) -> list[str]:
         for raw in cs.read(path).splitlines():
             words = raw.split("#", 1)[0].split()
             seen += words[1:] if words[:1] == ["@every"] else []
-    out = []
-    for name in dict.fromkeys(seen):
+    return list(dict.fromkeys(seen))
+
+
+def v7(db: Database, root: Path, cs) -> list[str]:
+    """FB-1274, docker reach: a check-map target (a row's, or an `@every` line's) whose recipe runs docker and that docker_targets
+    does not name runs in the light tier with docker fenced, red on a fresh store: refuse it before it runs. FB-1483: so does a
+    light target whose TESTS packages hold a database package; every such target is named in this one run (`v7_db`)."""
+    names = cs.csv_names(root, "KIT_DOCKER_TARGETS")
+    seen, out = map_targets(root, cs), []
+    for name in seen:
         rule = db.rules.get(name)
         word = next((w for line in (rule.recipe if rule else []) if (w := docker_word(line))), "")
         if word and not cs.class_match(name, names):
             out.append(f"{TAG} V7 {where(db, name)}: {name} runs {word} and docker_targets does not name it; the light tier fences docker")
-    return out
+    return out + v7_db(db, root, cs, seen, names)
+
+
+TESTS_WORD = re.compile(r"(?<![\w.-])TESTS=(\"[^\"]*\"|'[^']*'|\S+)")
+VAR_REF = re.compile(r"\$[({]([A-Za-z_][\w.-]*)[)}]")
+
+
+def test_words(db: Database, name: str) -> list[str]:
+    """The `TESTS=<unit> ...` words of a target: its recipe lines' and its target-specific `TESTS` variable's, a `$(VAR)` read
+    through the database (two levels); a word that stays a reference is no unit and is left out."""
+    rule = db.rules.get(name)
+    raw = [m[1].strip("\"'") for line in (rule.recipe if rule else []) for m in TESTS_WORD.finditer(line)]
+    raw += [value for var, value in (rule.vars if rule else []) if var == "TESTS"]
+    for _ in range(2):
+        raw = [VAR_REF.sub(lambda m: db.vars.get(m[1], ("", ""))[0], value) for value in raw]
+    return [w for value in raw for w in value.split() if "$" not in w]
+
+
+def covers(word: str, unit: str) -> bool:
+    """`./pkg`, `pkg/` and `pkg/...` (go's own wildcard) name the repo-relative package dir `unit` (`.` the root)."""
+    word = word.removeprefix("./").rstrip("/") or "."
+    if word == "...":
+        return True
+    return unit == word or (word.endswith("/...") and unit.startswith(word[:-3]))
+
+
+def db_units(root: Path) -> list[str]:
+    """The package dirs go-test.sh's own rule marks `needs: ["db"]` (its closure holds a KIT_GO_DB_IMPORTS path): `units --list`, the
+    one classifier, never a copy of it. [] when the project has no go-test.sh."""
+    script = root / "scripts" / "kit" / "go-test.sh"
+    if not script.is_file():
+        return []
+    proc = subprocess.run(["bash", str(script), "units", "--list"], cwd=root, capture_output=True, text=True, errors="replace",
+                          stdin=subprocess.DEVNULL)
+    if proc.returncode:
+        raise Unreadable(f"{TAG} go-test.sh units --list failed: {(proc.stderr.strip().splitlines() or ['no output'])[0]}")
+    rows = [json.loads(line) for line in proc.stdout.splitlines() if line.startswith("{")]
+    return [row["id"] for row in rows if "db" in row.get("needs", [])]
+
+
+def v7_db(db: Database, root: Path, cs, seen: list[str], docker: list[str]) -> list[str]:
+    """FB-1483: a map target the light tier runs (`unit` tier, docker not named) whose TESTS include a database package is red there
+    with docker fenced, one target per run. Derived once from go-test.sh's classifier, the whole list in this one run."""
+    if not (os.environ.get("KIT_GO_DB_IMPORTS", "") or cs.config_value(root, "KIT_GO_DB_IMPORTS")).strip():
+        return []  # empty: no package is a database package (go-test.sh)
+    classes = cs.class_lists(root)
+    asked = {name: words for name in seen if not cs.class_match(name, docker) and cs.target_tier(name, classes) == "unit"
+             and (words := test_words(db, name))}
+    if not asked:
+        return []
+    needing = db_units(root)
+    return [f"{TAG} V7 {where(db, name)}: {name} tests {unit}, which imports a KIT_GO_DB_IMPORTS path, and docker_targets does not name it; "
+            "the light tier fences docker"
+            for name, words in asked.items() for unit in [next((u for u in needing if any(covers(w, u) for w in words)), "")] if unit]
 
 
 def findings(db: Database) -> list[str]:
