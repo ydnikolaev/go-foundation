@@ -1,0 +1,9 @@
+# The delivery descriptor (standards/delivery.md "Push, release and CI"): what devkit and the deployer both read.
+# This file is the project's: devkit writes it once and never changes it; edit the keys here.
+# A key at its default may stay; an invalid file is an error in both tools, never a silent default.
+integration_branch: main
+release_tag: v{X}.{Y}.{Z}
+release_authority: owner
+stage_deploy_on: prerelease
+push_ci: none
+push_path: devkit push

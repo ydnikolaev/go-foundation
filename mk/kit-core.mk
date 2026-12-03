@@ -30,14 +30,15 @@ KIT_HARNESS_NEED_DEVKIT = set -- $(KIT_DEVKIT); command -v "$$1" >/dev/null 2>&1
 
 kit-harness: ## project instructions agree with the platform's and the repo (harness.* rows; warn rows exit 0)
 	@$(KIT_HARNESS_NEED_DEVKIT); \
-	$(KIT_DEVKIT) doctor --row harness.conflict --row harness.names --row harness.refs --row harness.restate --row harness.budget --row harness.gates --row harness.a2a
+	$(KIT_DEVKIT) doctor --row harness.conflict --row harness.names --row harness.refs --row harness.restate --row harness.budget --row harness.gates --row harness.deny --row harness.a2a --row delivery.descriptor
 
-# The command check: every devkit command the project's own `.claude/workflows`, `.claude/skills` and `.claude/agents` name exists
-# in the CLI's parser (`devkit guard verbs`; a repo with none of these folders passes with `0 commands`). A missing devkit is
-# an error, never a silent skip.
+# The citation check (`devkit guard verbs`): every devkit command, `make` target and repo path the managed texts (`.claude/rules`,
+# `.devkit`) name exists, and every devkit command the project's own `.claude/workflows`, `.claude/skills` and `.claude/agents` name
+# exists in the CLI's parser (a repo with none of these folders passes with `0 commands`). A missing devkit is an error, never a
+# silent skip. standards/workflows.md section 6 lists the roots and the `<!-- verbs: skip -->` mark.
 KIT_COMMANDS_NEED_DEVKIT = set -- $(KIT_DEVKIT); command -v "$$1" >/dev/null 2>&1 || { echo "commands: devkit not found (KIT_DEVKIT=$(KIT_DEVKIT)) · next: install devkit, or set KIT_DEVKIT" >&2; exit 1; }
 
-kit-commands: ## devkit commands named in the project's workflows, skills and agents exist in the CLI (`devkit guard verbs`)
+kit-commands: ## devkit commands, make targets and paths the managed texts name exist; the project's workflows, skills and agents name real commands (`devkit guard verbs`)
 	@$(KIT_COMMANDS_NEED_DEVKIT); \
 	$(KIT_DEVKIT) guard verbs
 
