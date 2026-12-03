@@ -8,7 +8,7 @@ import from devkit (unit-shaped); run as `python3 scripts/kit/ratchet.py <verb>`
     base   --tag T --file F... [--bound M=N]...        the base check alone, per file, whatever rows a producer feeds
     record --file F [--tag T] [--measure M] [--new-only] [--bound M=N]...
     lower  --file F [--tag T] [--measure M]
-    rank   --file F... [--json] [--bound M=N]...
+    rank   [--file F...] [--json] [--bound M=N]...      the keys worst first; no --file: every present file of config/*.ceiling
     status [--root DIR]                                 the adoption verdict (reads only `new` measures)
 
 Rows (stdin of check, record, lower): `<place>\\t<measure>\\t<amount>\\t<text>`; a three-field row `<place>\\t<measure>\\t<text>` is amount
@@ -94,6 +94,13 @@ FILES = {
     "config/quality-full.ceiling": FileRow((), ("dup",), QUALITY_NEXT, None),
 }
 NO_FILE = FileRow((), (), GO_NEXT, None)
+RANK_BOUNDS = {"file-lines": 800, "func-lines": 80}  # the assumed bounds of standards/ratchet.md a bare `rank` reads where a measure has none
+
+
+def present_files(host: "Host", root: str = ".") -> list:
+    """The ceiling files of FILES that exist under root, in name order: the one discovery of `status` and a bare `rank`."""
+    paths = (os.path.normpath(os.path.join(root, file)) for file in sorted(FILES))
+    return [path for path in paths if host.read(path) is not None]
 
 
 def measure_of(name: str) -> Measure:
@@ -741,7 +748,7 @@ def cmd_lower(a: argparse.Namespace, host: Host, stdin: str, out: list, err: lis
 def cmd_rank(a: argparse.Namespace, host: Host, out: list, err: list) -> int:
     bounds = Bounds(host, parse_bounds(a.bound))
     ranked = []
-    for file in a.file:
+    for file in a.file or present_files(host):
         text = host.read(file)
         if text is None:
             continue
@@ -750,7 +757,7 @@ def cmd_rank(a: argparse.Namespace, host: Host, out: list, err: list) -> int:
             if place.endswith(".go") and is_generated(host.read(place)):  # FB-1481: a line an older baseline holds for a file nobody may shrink
                 continue
             label = name or (row.two[-1] if row.two else "")
-            bound = bounds.of(label) if measure_of(label).bounded else None
+            bound = (bounds.of(label) or RANK_BOUNDS.get(label)) if measure_of(label).bounded else None
             score = (entry.max - bound) / bound if bound else float(entry.max)
             ranked.append({"file": file, "place": place, "measure": label, "max": entry.max, "bound": bound, "score": round(score, 4)})
     ranked.sort(key=lambda r: (-r["score"], r["file"], r["place"], r["measure"]))
@@ -821,7 +828,7 @@ def build_parser() -> Parser:
     p.add_argument("--file", required=True)
     p.add_argument("--measure")
     p = sub.add_parser("rank")
-    p.add_argument("--file", nargs="+", required=True)
+    p.add_argument("--file", nargs="+")
     p.add_argument("--json", action="store_true")
     bound(p)
     p = sub.add_parser("status")
