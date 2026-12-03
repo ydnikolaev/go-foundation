@@ -19,8 +19,9 @@ Rulings in `docs/rulings/` decide all of this; this is the working checklist.
 
 ## Release a unit
 `devkit foundation release <id> <X.Y.Z>`: refuses without `releasenotes/<X.Y.Z>.yaml` or on a red gate, runs the
-tests under `floor` and `newest` and the lint, then tags `units/<id>/vX.Y.Z`. `make public-scan`, then push that one tag
-yourself (R-7; main, force-push and tag deletion stay owner-gated). Who uses which unit is each consumer's own manifest
+tests under `floor` and `newest` and the lint, then tags `units/<id>/vX.Y.Z`. `make public-scan`, then
+`devkit foundation publish <id> X.Y.Z` pushes main and the one tag after a green `make check` and public-scan (R-10,
+devkit ruling 340); force-push and tag deletion stay owner-gated. Who uses which unit is each consumer's own manifest
 (`devkit foundation status` there), never a list kept here (R-5).
 Breaking after v1: the module path becomes `units/<id>/vN`.
 
