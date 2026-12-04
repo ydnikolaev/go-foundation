@@ -20,7 +20,7 @@ repo-relative path (`.` the root); `--places` takes places too: `<dir>` is that 
 Verdict: a key over its max, or an unlisted key over its bound (a bounded measure) or over 0 (a count measure), is a finding; a max
 above the amount says `lower it to <n>`; a listed key with no row is `lower it to 0` (inside `--places`); `typecheck` is never baselined.
 A `new` measure the file records not is advisory (its findings print, exit 0). The base is KIT_RATCHET_BASE, else `git merge-base HEAD
-<trunk>` (KIT_TRUNK, else main): a line raised over it passes only with `# raise: <why>` written in the same change, and a measure
+main` (the only trunk, R-338): a line raised over it passes only with `# raise: <why>` written in the same change, and a measure
 the base records and the head drops is a finding unless the header carries a new `# raise: <why>`. An unlisted bounded key at or
 above KIT_QUALITY_WARN_PCT (default 80) percent of its bound prints a warning.
 Exit: 0 green or advisory, 1 a finding, 2 usage."""
@@ -68,6 +68,7 @@ for _name in ("typecheck", "nolint", "sleep", "count"):
     MEASURES[_name] = Measure(None, None, "findings", False, "dir")
 UNKNOWN = Measure(None, None, "findings", False, "dir")  # a linter a project adds: a count measure, folded by directory, always enforced
 NEVER_BASELINED = "typecheck"
+TRUNK = "main"  # the only trunk (R-338): the base is the merge-base with it
 GO_NEXT = "make kit-go-baseline"
 QUALITY_NEXT = "make quality-record"
 ADOPT = "standards/ratchet.md#adopt"
@@ -379,8 +380,7 @@ def resolve_base(host: Host) -> "tuple[str | None, str]":
     if explicit:
         sha = host.git("rev-parse", "--verify", "-q", explicit + "^{commit}")
         return (sha.strip(), "") if sha and sha.strip() else (None, f" (KIT_RATCHET_BASE={explicit} is not a commit)")
-    trunk = host.knob("KIT_TRUNK") or "main"
-    for ref in (f"refs/heads/{trunk}", f"refs/remotes/origin/{trunk}"):
+    for ref in (f"refs/heads/{TRUNK}", f"refs/remotes/origin/{TRUNK}"):
         if host.git("rev-parse", "--verify", "-q", ref):
             sha = host.git("merge-base", "HEAD", ref)
             return (sha.strip(), "") if sha and sha.strip() else (None, "")

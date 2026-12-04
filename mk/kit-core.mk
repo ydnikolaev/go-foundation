@@ -53,7 +53,7 @@ kit-workflows: ## the project's workflow scripts keep the convention and pass th
 
 # The test-world refusal (WORLDS, REQ-17, R-317): a test file the change touches (and only that one) may not hold more sites that build a
 # repo, a binary or a temp tree per test than at the base (scripts/kit/test-grep.py; no baseline file: an untouched file is never read).
-# The base is ratchet.py's: KIT_RATCHET_BASE, else the merge-base with KIT_TRUNK or main.
+# The base is ratchet.py's: KIT_RATCHET_BASE, else the merge-base with main (the only trunk).
 kit-test-grep: ## a changed test file builds no more repos, binaries or temp trees per test than at its base (scripts/kit/test-grep.py)
 	@python3 scripts/kit/test-grep.py
 

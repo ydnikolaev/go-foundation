@@ -16,7 +16,7 @@ Three measures per test file, each a count of sites, by stack (a Go `_test.go`; 
 
 It judges the change, not the tree: only a test file the change touches is read (the files changed since the base, `git diff
 --name-status -M <base>` plus the untracked ones), and a measure counted at the head above its count at the base (0 for a new file) is red. The
-base is ratchet.py's `resolve_base`: KIT_RATCHET_BASE, else `git merge-base HEAD <trunk>` (KIT_TRUNK, else main). A renamed or moved test file is
+base is ratchet.py's `resolve_base`: KIT_RATCHET_BASE, else `git merge-base HEAD <trunk>` (`main`, the only trunk: R-338). A renamed or moved test file is
 judged against its old path's counts at the base; a copy, or a rename git does not pair, is a new file. An untouched file is never read, so a
 site that is there today never reds a check and each change can only keep or lower the count: no baseline file.
 
@@ -493,7 +493,7 @@ def main(host=None, out=None, err=None) -> int:
     if not found:
         print(f"test-grep: ok ({len(files)} test file(s) judged against {sha[:12]})", file=out)
         return 0
-    trunk = host.knob("KIT_TRUNK") or "main"
+    trunk = ratchet.TRUNK
     tip = trunk_tip(host, trunk)
     rule = counts_rule(trunk, sha)
     ruled: dict = {}
