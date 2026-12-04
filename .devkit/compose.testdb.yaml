@@ -1,0 +1,41 @@
+# managed by devkit — do not edit; fix upstream in ~/Developer/projects/devkit
+# The repo's one test Postgres (scripts/kit/testdb.sh, `make kit-testdb-up`), shared by every checkout: each checkout keeps its
+# databases under its own prefix (testdb.sh). Data is on tmpfs with fsync off (test data only). It binds 127.0.0.1 and TESTDB_PORT
+# from config/ports.env. TESTDB_IMAGE overrides the pin (Postgres 15 or newer: testdb.sh drops with FORCE (13) and clones with
+# STRATEGY FILE_COPY (15)). No run label: this server outlives the make that started it, and `docker-reclaim.sh --dead-runs`
+# keeps a container with a lifecycle label whose stack is not test or e2e. shared=true: the leak gate never counts it.
+# The tmpfs is where the image declares its VOLUME: /var/lib/postgresql/data, and from Postgres 18 /var/lib/postgresql (FB-1207).
+# testdb.sh reads the image's declared volumes and sets TESTDB_PG_MOUNT itself; it is not a setting.
+name: go-foundation-testdb
+
+services:
+  postgres:
+    image: ${TESTDB_IMAGE:-postgres:17-alpine@sha256:9beea1b7f176d67e49e23092c63db9e98db32b303ce1b510749379ef46a3dcdd}
+    container_name: go-foundation-testdb
+    init: true
+    command: ["postgres", "-c", "fsync=off", "-c", "synchronous_commit=off", "-c", "full_page_writes=off", "-c", "max_connections=300"]
+    environment:
+      POSTGRES_HOST_AUTH_METHOD: trust
+    ports:
+      - "127.0.0.1:${TESTDB_PORT:?}:5432"
+    tmpfs:
+      - ${TESTDB_PG_MOUNT:-/var/lib/postgresql/data}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    labels:
+      dev.go-foundation.owner: go-foundation
+      dev.go-foundation.stack: testdb
+      dev.go-foundation.class: cache
+      dev.go-foundation.lifecycle: on-demand
+      dev.go-foundation.up: kit-testdb-up
+      dev.go-foundation.shared: "true"
+    mem_limit: 2048m
+
+networks:
+  default:
+    labels:
+      dev.go-foundation.owner: go-foundation
+      dev.go-foundation.stack: testdb

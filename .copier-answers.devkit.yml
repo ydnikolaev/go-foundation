@@ -3,6 +3,7 @@
 _commit: v0.43.0
 _src_path: /Users/yuranikolaev/.devkit/current
 deploy_branches: detect
+docker_targets: ''
 foundation_module_root: github.com/ydnikolaev/go-foundation
 foundation_stack: go
 heavy_targets: ''
@@ -11,6 +12,7 @@ id_prefix_aliases: ''
 light_targets: ''
 modules:
 - go
+- docker
 - docs
 - foundation
 port_base: 7800
@@ -18,4 +20,6 @@ port_span: 100
 prefix: GF
 project: go-foundation
 queue_cores: 6
+queue_cores_docker: 8
 queue_cores_map: ''
+queue_open_ports: ''
