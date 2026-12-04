@@ -23,7 +23,8 @@ inside its date prints and is not red; a package that failed with no failing tes
 timeout) is red. A package that did not build is exit 2 (unmeasured), which wins over exit 1.
 Test DB skip (DK-174, not --short): a test that skipped with a line naming the testdb unit and its URL variable (`testdb: ...
 TESTDB_URL ...`, the shape of the unit's own `testdb: round trip skipped: TESTDB_URL is unset`) is red even with a ledger row:
-the DB suite could not run. stderr gets `go-test: infra: <pkg> <test>: <line> · next: make kit-testdb-up`. The unit's `-short`
+the DB suite could not run. stderr gets `go-test: infra: <pkg> <test>: <line> · next: make kit-testdb-up` where the docker module is on (scripts/kit/testdb.sh
+sits beside this script), else (FB-1491) `next: export TESTDB_URL=<admin DSN of a Postgres 15+>, or add the docker module ...`. The unit's `-short`
 skip names no URL variable and the light tier is --short, so both stay skips; any other skip is judged as before.
 --skip-pkgs FILE gets the packages with a test-level skip, sorted.
 --results FILE gets one JSON line per package: {"id", "exit", "wall_s", "cached", "tests", "skips", "tier"} (the adapter's unit
@@ -50,7 +51,8 @@ DATE_RE = re.compile(r"^\d{4}-\d\d-\d\d$")
 SKIP_LEDGER = "config/go-skip.ledger"
 TESTDB_NAMESPACE = "testdb: "  # the testdb unit prefixes every message it emits with this
 TESTDB_ENV = "TESTDB_URL"  # and names its server variable in the one it emits when there is no server
-TESTDB_NEXT = "make kit-testdb-up"
+TESTDB_NEXT = "make kit-testdb-up"  # a goal of the docker module (mk/kit-testdb.mk, which runs scripts/kit/testdb.sh)
+TESTDB_NEXT_NO_DOCKER = f"export {TESTDB_ENV}=<admin DSN of a Postgres 15+>, or add the docker module (devkit update --add docker) for {TESTDB_NEXT}"
 PACKAGE_OUTPUT_CAP = 60  # lines of a package's own output printed when it fails with no failing test
 
 Key = Tuple[str, str]
@@ -240,7 +242,7 @@ class Judge:
         ledgered = 0
         for (package, test), reason in self.skips.items():
             if (package, test) in self.infra and not self.args.short:
-                print(f"go-test: infra: {package}\t{test}: {self.infra[(package, test)]} · next: {TESTDB_NEXT}", file=sys.stderr)
+                print(f"go-test: infra: {package}\t{test}: {self.infra[(package, test)]} · next: {TESTDB_NEXT if has_testdb_goal() else TESTDB_NEXT_NO_DOCKER}", file=sys.stderr)
                 self.skip_red.add(package)  # a ledger row does not excuse a DB suite that could not run
                 red = 1
             elif (package, test) in known:
@@ -322,6 +324,11 @@ def testdb_down_line(lines: Iterable[str]) -> str:
             if TESTDB_NAMESPACE in text and TESTDB_ENV in text:
                 return text
     return ""
+
+
+def has_testdb_goal() -> bool:
+    """True when the docker module is rendered here: its testdb.sh sits beside this script (as wt-reap.sh reads it), and so does kit-testdb-up."""
+    return Path(__file__).resolve().with_name("testdb.sh").is_file()
 
 
 def parse_date(text: str) -> Optional[datetime.date]:
