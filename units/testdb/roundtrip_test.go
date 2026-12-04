@@ -22,9 +22,13 @@ import (
 	"time"
 )
 
-// adminURL is TESTDB_URL, or the announced skip.
+// adminURL is TESTDB_URL, or the announced skip. Under -short it skips first: New skips there, so a round trip
+// that counts its databases and migrations would assert over nothing.
 func adminURL(t *testing.T) string {
 	t.Helper()
+	if testing.Short() {
+		t.Skip("testdb: round trip skipped under -short; the slow tier runs it")
+	}
 	u := os.Getenv(envURL)
 	if u == "" {
 		t.Skip("testdb: round trip skipped: TESTDB_URL is unset; point it at an admin DSN of a Postgres 15+ and run with -v")
