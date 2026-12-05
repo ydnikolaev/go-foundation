@@ -123,11 +123,22 @@ kit-go-fmt: ## gofmt -w every tracked .go file (not testdata, vendor, _x or .x)
 # not linted is not judged, and its base check is the kit-go-ratchet item's, never narrowed.
 # Any non-zero exit of the tool is then a failure to run (exit 2), never judged. Without the file the run goes through the same judge with an
 # empty baseline (`--allow-missing`): the four baseline linters are red as before, and funlen and dupl, `new` measures, print their advisory
-# with `next: make kit-go-baseline` and exit 0 (DK-348); a red run ends with a pointer to standards/adopt.md#go-baseline.
+# with `next: make kit-go-baseline` and exit 0 (DK-348); a red run ends with `<N> findings and no config/go-lint.ceiling: make kit-go-baseline records
+# them (standards/adopt.md#go-baseline)`, N the lines of the findings file.
+# LINT-FORECAST (LR-8): KIT_GO_CEILING=owed is the verdict of the update step `go-lint-baseline` and nothing else: `test -f config/go-lint.ceiling`, made
+# first. Present: exit 0, no tool runs. Absent: always red; no gofmt and no go mod tidy (they could turn it red or end it), the whole-tree golangci run, then the
+# count line last; a tool failure is exit 1 with `no config/go-lint.ceiling (finding count unknown: <the tool line>)` last, never exit 2.
 # A build error prints as `<path>:1: : # <pkg>` and the linter `(typecheck)` ends the line after it, so a line with no linter takes the
 # first following line that ends in one (else `unknown`).
-kit-go-lint: ## gofmt, go mod tidy (offline first; a module missing from the cache is fetched once) and the golangci-lint v2 baseline (.golangci.yml: govet, errorlint, wrapcheck, nolintlint) in every go.mod dir, the changed packages in a light run; config/go-lint.ceiling counts old findings
+kit-go-lint: ## gofmt, go mod tidy (offline first; a module missing from the cache is fetched once) and the golangci-lint v2 baseline (.golangci.yml: govet, errorlint, wrapcheck, nolintlint) in every go.mod dir, the changed packages in a light run; config/go-lint.ceiling counts old findings; KIT_GO_CEILING=owed: exit 0 with the file, else exit 1 with the finding count (no gofmt or tidy)
 	@set -f; \
+	owed=""; \
+	if [ "$$KIT_GO_CEILING" = owed ]; then \
+		if [ -f config/go-lint.ceiling ]; then echo "kit-go-lint: config/go-lint.ceiling present: no baseline owed"; exit 0; fi; owed=1; \
+	fi; \
+	found=.artifacts/tmp/go-lint-findings.tsv; \
+	count_line() { printf 'kit-go-lint: %s findings and no config/go-lint.ceiling: make kit-go-baseline records them (standards/adopt.md#go-baseline)\n' "$$(wc -l <"$$found" | tr -d ' ')" >&2; }; \
+	tool_failed() { if [ -n "$$owed" ]; then echo "kit-go-lint: no config/go-lint.ceiling (finding count unknown: $$1)" >&2; exit 1; fi; exit 2; }; \
 	mods="$$(git ls-files -co --exclude-standard -- go.mod '*/go.mod' | sort -u)"; \
 	if [ -z "$$mods" ]; then echo "kit-go-lint: no go.mod: nothing to lint"; exit 0; fi; \
 	dirs=""; \
@@ -155,6 +166,7 @@ kit-go-lint: ## gofmt, go mod tidy (offline first; a module missing from the cac
 		files="$$(git ls-files -co --exclude-standard -- '*.go' | awk '!/(^|\/)(testdata|vendor|_[^\/]*|\.[^\/]+)\//')"; \
 	fi; \
 	if [ -z "$$targets" ]; then echo "kit-go-lint: no Go package among the changed paths"; exit 0; fi; \
+	if [ -z "$$owed" ]; then \
 	command -v gofmt >/dev/null 2>&1 || { echo "kit-go-lint: gofmt is not on PATH: install Go" >&2; exit 2; }; \
 	errf="$$(mktemp "$${TMPDIR:-/tmp}/kit-go-lint.XXXXXX")" || exit 2; trap 'rm -f "$$errf"' EXIT; \
 	fail=0; present=""; \
@@ -175,16 +187,17 @@ kit-go-lint: ## gofmt, go mod tidy (offline first; a module missing from the cac
 		fi; \
 	done; \
 	if [ "$$fail" -ne 0 ]; then exit 1; fi; \
+	fi; \
 	bin="$$(command -v "$(GOLANGCI_LINT)" 2>/dev/null)"; \
 	if [ -z "$$bin" ]; then \
-		echo "kit-go-lint: $(GOLANGCI_LINT) is not installed: not a pass. Install v2: brew install golangci-lint, or go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@latest" >&2; exit 2; fi; \
+		echo "kit-go-lint: $(GOLANGCI_LINT) is not installed: not a pass. Install v2: brew install golangci-lint, or go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@latest" >&2; tool_failed "$(GOLANGCI_LINT) is not installed"; fi; \
 	ver="$$("$$bin" --version 2>&1)"; \
 	case "$$ver" in *"version 2."*) ;; *) \
-		echo "kit-go-lint: $$bin is not golangci-lint v2 (.golangci.yml is version 2; pin: config/versions.toml [template] in devkit): upgrade it" >&2; exit 2 ;; esac; \
-	[ -f .golangci.yml ] || { echo "kit-go-lint: .golangci.yml is missing: run devkit update --apply" >&2; exit 2; }; \
+		echo "kit-go-lint: $$bin is not golangci-lint v2 (.golangci.yml is version 2; pin: config/versions.toml [template] in devkit): upgrade it" >&2; tool_failed "$$bin is not golangci-lint v2" ;; esac; \
+	[ -f .golangci.yml ] || { echo "kit-go-lint: .golangci.yml is missing: run devkit update --apply" >&2; tool_failed ".golangci.yml is missing"; }; \
 	cfg="$(CURDIR)/.golangci.yml"; \
 	GOFLAGS="$${GOFLAGS:+$$GOFLAGS }-trimpath"; export GOFLAGS; \
-	top="$$(git rev-parse --show-toplevel 2>/dev/null || pwd)"; found=.artifacts/tmp/go-lint-findings.tsv; \
+	top="$$(git rev-parse --show-toplevel 2>/dev/null || pwd)"; \
 	mkdir -p .artifacts/tmp; : > "$$found"; \
 	for dir in $$(printf '%s\n' "$$targets" | cut -f1 | sort -u); do \
 		args=""; \
@@ -194,13 +207,14 @@ kit-go-lint: ## gofmt, go mod tidy (offline first; a module missing from the cac
 		[ -n "$$args" ] || continue; \
 		echo "kit-go-lint: $$dir"; \
 		o="$$(cd "$$dir" && "$$bin" run --allow-serial-runners --config "$$cfg" --issues-exit-code=0 --path-mode abs --output.text.print-issued-lines=false $$args)"; r=$$?; \
-		if [ "$$r" -ne 0 ]; then echo "kit-go-lint: $$bin exited $$r in $$dir: a tool failure, not judged" >&2; if [ -n "$$o" ]; then printf '%s\n' "$$o" >&2; fi; exit 2; fi; \
+		if [ "$$r" -ne 0 ]; then echo "kit-go-lint: $$bin exited $$r in $$dir: a tool failure, not judged" >&2; if [ -n "$$o" ]; then printf '%s\n' "$$o" >&2; fi; tool_failed "$$bin exited $$r in $$dir"; fi; \
 		printf '%s\n' "$$o" | awk -v t1="$(CURDIR)" -v t2="$$top" -v t3="$$(pwd -P)" -v t4="$$(pwd)" 'function rel(p,  k, t) { for (k = 1; k <= 4; k++) { t = tp[k]; if (t != "" && index(p, t "/") == 1) return substr(p, length(t) + 2) } return p } function emit() { if (have) printf "%s\t%s\t%s\n", r, (l == "" ? "unknown" : l), r rest; have = 0 } BEGIN { tp[1] = t1; tp[2] = t2; tp[3] = t3; tp[4] = t4 } /^\// { emit(); if (!match($$0, /^[^:]+:[0-9]+/)) next; f = substr($$0, 1, index(substr($$0, 1, RLENGTH), ":") - 1); r = rel(f); rest = substr($$0, length(f) + 1); l = ""; if (match($$0, /\([A-Za-z0-9_-]+\)$$/)) l = substr($$0, RSTART + 1, RLENGTH - 2); have = 1; next } have && l == "" && match($$0, /\([A-Za-z0-9_-]+\)$$/) { l = substr($$0, RSTART + 1, RLENGTH - 2) } END { emit() }' >> "$$found"; \
 	done; \
 	export KIT_CEILING_TOOL="$$(printf '%s\n' "$$ver" | sed -n 1p)"; \
 	case "$$KIT_GO_CEILING" in \
 	write) python3 scripts/kit/ratchet.py record --tag kit-go-lint --file config/go-lint.ceiling < "$$found"; exit $$? ;; \
 	new) python3 scripts/kit/ratchet.py record --new-only --tag kit-go-lint --file config/go-lint.ceiling < "$$found"; exit $$? ;; \
+	owed) count_line; exit 1 ;; \
 	esac; \
 	if [ -n "$$narrow" ]; then \
 		places="$$(printf '%s\n' "$$targets" | awk -F'\t' '{ o = $$1; a = $$2; if (a == "./...") p = (o == "." ? "./..." : o "/..."); else if (a == ".") p = o; else { r = substr(a, 3); p = (o == "." ? r : o "/" r) } print p }')"; \
@@ -208,7 +222,7 @@ kit-go-lint: ## gofmt, go mod tidy (offline first; a module missing from the cac
 	else \
 		python3 scripts/kit/ratchet.py check --tag kit-go-lint --file config/go-lint.ceiling --allow-missing --no-base < "$$found"; r=$$?; \
 	fi; \
-	if [ "$$r" -eq 1 ] && [ ! -f config/go-lint.ceiling ]; then echo "kit-go-lint: adopting with old findings? standards/adopt.md#go-baseline" >&2; fi; \
+	if [ "$$r" -eq 1 ] && [ ! -f config/go-lint.ceiling ]; then count_line; fi; \
 	exit $$r
 
 kit-go-grep: ## Refuse //nolint and time.Sleep in _test.go files (whole tree); config/go-grep.ceiling counts old ones

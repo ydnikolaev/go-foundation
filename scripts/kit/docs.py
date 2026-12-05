@@ -346,6 +346,17 @@ def stored_ids(base: Path, stem: str, slug: bool) -> set[str]:
     return found
 
 
+# A migrated ruling's provenance line names the id it was renamed from (`ADR-001`): that id stays known, an alias, never an `R-n`.
+# `devkit.records.backlog.PROVENANCE_ID` is the same pattern (tests/template/test_docs_foreign_ruling.py holds the two equal).
+PROVENANCE_ID = re.compile(r"^Migrated from .+, source id ((?!R-)[A-Z][A-Z0-9]*-\d+)\.$", re.M)
+
+
+def provenance_ids(base: Path) -> set[str]:
+    """The alias ids of the rulings stored in `base` (`R-*.md` and `archive/*/R-*.md`)."""
+    return {i for p in [*base.glob("R-*.md"), *base.glob("archive/*/R-*.md")]
+            for i in PROVENANCE_ID.findall(p.read_text(encoding="utf-8", errors="replace"))}
+
+
 def r_key(ref: str) -> str:
     """`R-001` and `R-1` are the same ruling (standards/docs.md): R ids compare by number; other prefixes are as written."""
     m = re.fullmatch(r"R-(\d+)", ref)
@@ -384,7 +395,9 @@ def cross_ref() -> tuple[list[str], list[str]]:
     rs = legacy | (stored_ids(r / "docs/rulings", "R-", slug=False) if store else set())
     known = {"ADR": adrs, "R": {r_key(i) for i in rs}}  # R-n of any width is one ruling: R-001 is R-1.md
     known[pre] = known.get(pre, set()) | items
-    former = [a for a in id_aliases() if a not in (pre, "ADR", "R")]
+    for a in (provenance_ids(r / "docs/rulings") if store else ()):
+        known.setdefault(a.split("-")[0], set()).add(a)
+    former =[a for a in id_aliases() if a not in (pre, "ADR", "R")]
     rn = r"\d+" if store else r"\d{3}"  # a two-digit R-89 in prose is a host ruling unless the project keeps R-n files
     alt = "|".join(re.escape(x) for x in sorted({"ADR", pre, *former}, key=lambda x: (-len(x), x)))
     cite = rf"\b(?:(?:{alt})-\d{{3}}|R-{rn})\b"
