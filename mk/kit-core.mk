@@ -30,7 +30,7 @@ KIT_HARNESS_NEED_DEVKIT = set -- $(KIT_DEVKIT); command -v "$$1" >/dev/null 2>&1
 
 kit-harness: ## project instructions agree with the platform's and the repo (harness.* rows; warn rows exit 0)
 	@$(KIT_HARNESS_NEED_DEVKIT); \
-	$(KIT_DEVKIT) doctor --row harness.conflict --row harness.names --row harness.refs --row harness.restate --row harness.budget --row harness.gates --row harness.deny --row harness.a2a --row delivery.descriptor
+	$(KIT_DEVKIT) doctor --row harness.conflict --row harness.names --row harness.refs --row harness.restate --row harness.budget --row harness.gates --row harness.deny --row harness.a2a --row delivery.descriptor --row git.maintenance-lock
 
 # The citation check (`devkit guard verbs`): every devkit command, `make` target and repo path the managed texts (`.claude/rules`,
 # `.devkit`) name exists, and every devkit command the project's own `.claude/workflows`, `.claude/skills` and `.claude/agents` name
