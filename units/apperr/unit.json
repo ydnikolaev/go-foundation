@@ -1,0 +1,33 @@
+{
+  "id": "apperr",
+  "stack": "go",
+  "kind": "primitive",
+  "stability": "experimental",
+  "summary": "return typed errors with a stable code, HTTP status and client-safe message",
+  "keywords": [
+    "app error",
+    "api error",
+    "error code",
+    "error handling",
+    "status code",
+    "field errors",
+    "validation",
+    "not found",
+    "conflict",
+    "422",
+    "retry-after",
+    "error response",
+    "leak internals",
+    "database failure",
+    "form"
+  ],
+  "use_when": [
+    "a handler must answer with a machine code a client switches on",
+    "form fields are refused one by one; internal causes stay in logs"
+  ],
+  "not_for": [
+    "writing the HTTP response or logging: the unit ships no writer or logger, your boundary function does both",
+    "plain internal errors no client sees: wrap them with fmt.Errorf and %w"
+  ],
+  "pairs": []
+}

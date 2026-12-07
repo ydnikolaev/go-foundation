@@ -3,6 +3,7 @@
 | adoption | module | experimental | track what a tool's releases still ask of the repositories using it |
 | agentdocs | module | experimental | ship agent guides inside a CLI and install them into a repository |
 | alert | primitive | experimental | send operational alerts without flooding the channel |
+| apperr | primitive | experimental | return typed errors with a stable code, HTTP status and client-safe message |
 | avatar | primitive | experimental | give users a pick-one set of generated profile pictures |
 | clock | primitive | experimental | test time-dependent code without sleeping |
 | comments | primitive | experimental | rules of a one-level comment thread: reply attach, edit window, content caps, honeypot, delete to stub, added mentions |

@@ -1,0 +1,21 @@
+schema: foundation/releasenotes/v1
+version: 0.1.0
+released: unreleased
+headline: First release, a typed application error with a code, an HTTP status and a client-safe message, taken from a consumer
+changes:
+  - id: APPERR-0100-1
+    kind: feat
+    impact: high
+    subject: Typed application errors as a shared unit
+    detail: >-
+      Error carries a stable Code, an HTTP Status, a client-facing Message, refused Fields, a Cause for the logs and a
+      RetryAfter wait. Constructors cover the common statuses, New takes a module's own code, errors.Is matches by code
+      and As finds the Error in a chain. The unit writes no response. Taken from a consumer at its own tested state.
+    affects:
+      - apperr.Error
+      - apperr.Code
+      - apperr.FieldError
+      - apperr.As
+    action:
+      scope: none
+      why: A first import has nothing to migrate; the unit README's Install and Wire sections are the steps.

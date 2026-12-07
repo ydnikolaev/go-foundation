@@ -46,3 +46,5 @@ go/own-avatar	serve the logged-in user's own profile picture over http so a requ
 go/own-avatar	endpoint returning my picture for the current session, 404 when I have none and a private cache header
 go/repofile	read a file from a relative path safely, refusing path traversal and symlinks
 go/repofile	stop manifest entries escaping my project folder via dot-dot directory traversal or pulling huge documents into memory
+go/apperr	return a typed API error with an error code and HTTP status from my Go handler
+go/apperr	the browser must tell apart a missing record from a duplicate and highlight the wrong form input, without ever seeing what the database said

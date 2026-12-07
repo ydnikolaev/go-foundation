@@ -4,6 +4,7 @@ use (
 	./units/adoption
 	./units/agentdocs
 	./units/alert
+	./units/apperr
 	./units/avatar
 	./units/clock
 	./units/comments
