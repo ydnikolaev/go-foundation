@@ -62,14 +62,17 @@ pkg_bound="$(bound KIT_GO_PKG_LINES 2000)"; rc=$?
 file_bound="$(bound KIT_GO_FILE_LINES 800)"; rc=$?  # a set file bound does not opt in (LR-5 finding 10): `file-lines` is a new measure, advisory until recorded
 [ "$rc" -eq 1 ] && exit 2
 
+kept=""
+while IFS= read -r -d '' f; do
+  [ -f "$f" ] || continue  # tracked but deleted from the work tree
+  case "/$f" in */vendor/*|*/testdata/*) continue ;; esac
+  case "$f" in docs/features/archive/*) continue ;; esac  # FB-1385: the archive is off disk in a sparse lane tree
+  case "$f" in *_test.go) continue ;; esac
+  kept+="$f"$'\n'
+done < <(git ls-files -co --exclude-standard -z -- '*.go')
+
 rows="$(
-  while IFS= read -r -d '' f; do
-    [ -f "$f" ] || continue  # tracked but deleted from the work tree
-    case "/$f" in */vendor/*|*/testdata/*) continue ;; esac
-    case "$f" in docs/features/archive/*) continue ;; esac  # FB-1385: the archive is off disk in a sparse lane tree
-    case "$f" in *_test.go) continue ;; esac
-    printf '%s\n' "$f"
-  done < <(git ls-files -co --exclude-standard -z -- '*.go') |
+  printf '%s' "$kept" |
   LC_ALL=C awk '
     # count(f): sets cnt (code lines) and ismain (first code line is `package main`).
     function count(f,   line, n, i, c, c2, d, has, code, seen) {

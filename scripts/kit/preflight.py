@@ -8,14 +8,15 @@ Sources, in order: `.devkit/preflight.d/core.ini`, the other `.devkit/preflight.
 then the project's `config/preflight.ini` and `config/preflight.d/*.ini` by name; `--rows <file>` (repeatable) replaces the
 list. A row is an INI section `[<id>]` with checks.toml's names where they mean the same (`command`, `next`, `fix`,
 `owner`) plus `kind` (infra | preflight), `goals` (fnmatch patterns over the goals, default `*`), `marker` (a path: absent,
-the row does not run), `timeout` (default 2, at most 10), and for `fix = safe` only `repair` (required) and
+the row does not run), `timeout` (default 2, at most 10), `timeout_next` (the `next` of a probe that gave no answer in time,
+when the command's own hang has another cause than the thing probed), and for `fix = safe` only `repair` (required) and
 `repair_timeout` (default 60, at most 300). A command is argv by shlex, never a shell, run in the root (the cwd); a first
 word `preflight-probe` is the kit's probes script beside this file. `[skip]` in a project file: `<id> = <reason>`.
 An unknown or missing key, a bad id, an id twice, a value out of range: exit 2 naming the file and the section.
 
 Run: serially, the rows whose goals match (`--goals`, else KIT_GOALS) and whose marker exists. A probe exits 0 green, else
 red with its last output line as the cause; a probe line `next: <cmd>` overrides the row's `next`. Past `timeout` its
-process group is killed (red `timeout`). The first red stops: no later row runs. A red `fix = safe` row takes the lock
+process group is killed (red `timeout`, its `next` the row's `timeout_next` when set). The first red stops: no later row runs. A red `fix = safe` row takes the lock
 `<git common dir>/kit/preflight-<id>.lock`, probes again (a run that waited on the lock finds it repaired), runs `repair`
 once and probes once more. Lines: red `preflight: <id> <kind|timeout>: <cause> · next: <next>` (stderr), repaired
 `preflight: <id> fixed: <cause> · repaired by: <repair>`, green `preflight: ok <n> rows in <s> s (skipped <k>: ...)`; over
@@ -47,7 +48,7 @@ ID_RE = re.compile(r"^[a-z0-9_-]+(\.[a-z0-9_-]+)*$")
 SHARED_KEYS = ("command", "next", "fix", "owner")
 KINDS = ("infra", "preflight")
 REQUIRED = ("command", "next", "fix", "owner", "kind")
-OPTIONAL = ("goals", "marker", "timeout", "repair", "repair_timeout")
+OPTIONAL = ("goals", "marker", "timeout", "timeout_next", "repair", "repair_timeout")
 TIMEOUT_S, TIMEOUT_MAX = 2.0, 10.0
 REPAIR_S, REPAIR_MAX = 60.0, 300.0
 NOTE_S = 5.0  # a note past it, never a refusal (LIGHT_BUDGET_S precedent)
@@ -83,6 +84,7 @@ class Row:
     goals: list = field(default_factory=lambda: ["*"])
     marker: str = ""
     timeout: float = TIMEOUT_S
+    timeout_next: str = ""
     repair: list = field(default_factory=list)
     repair_timeout: float = REPAIR_S
 
@@ -157,6 +159,9 @@ def row_of(section: configparser.SectionProxy, src: str) -> Row:
     row.marker = section.get("marker", "").strip()
     if "timeout" in keys:
         row.timeout = seconds(section["timeout"], TIMEOUT_MAX, where, "timeout")
+    row.timeout_next = section.get("timeout_next", "").strip()
+    if "timeout_next" in keys and not row.timeout_next:
+        raise Malformed(f"{where}: timeout_next is empty")
     if fix == "safe":
         if not section.get("repair", "").strip():
             raise Malformed(f"{where}: fix = safe needs repair")
@@ -250,7 +255,7 @@ def judge(code, out: str, row: Row, limit: float) -> tuple:
     causes = [ln for ln in lines if not ln.startswith("next:")]
     nxt = nexts[-1] if nexts else row.next
     if code is None:
-        return "timeout", f"no answer in {limit:g} s", nxt
+        return "timeout", f"no answer in {limit:g} s", row.timeout_next or nxt  # FB-1516: the probe's own binary may be what hung
     if code == 0:
         return "ok", "", nxt
     return "red", causes[-1] if causes else f"exit {code}", nxt
