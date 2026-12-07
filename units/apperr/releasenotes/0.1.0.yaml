@@ -1,6 +1,6 @@
 schema: foundation/releasenotes/v1
 version: 0.1.0
-released: unreleased
+released: 2026-12-07
 headline: First release, a typed application error with a code, an HTTP status and a client-safe message, taken from a consumer
 changes:
   - id: APPERR-0100-1
