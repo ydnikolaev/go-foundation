@@ -28,14 +28,25 @@ non-empty `## Proof` section; `devkit rec ruling new --exception <file> --ceilin
 holds within each point; a file with records at both points is judged by the trunk tip's (it is newer). Two live records for one file at a
 point, or one that lacks a part, stay red and say so. A repo with no docs/rulings is judged as before.
 
-Exit 0 green, no base (`test-grep: base: none`) or nothing changed, 1 a finding."""
+Exit 0 green, no base (`test-grep: base: none`) or nothing changed, 1 a finding.
+
+`--owed [--json]` lists the tree instead of judging the change (C-11; the doctor's row `worlds.owed` runs it): every test file of HEAD's commit
+(`git ls-tree`, not the index) with a `world-build` or `world-repo` site, less the files a module owns. A file's exception record lets it through as
+above. The text is HEAD's: a file `git diff --name-only HEAD` does not name is read from the work tree (it equals HEAD's blob), a file it names or
+one the work tree lacks by `git show HEAD:<file>`, so a work-tree or index edit neither reds nor greens the row. The one input read from the work
+tree is the module-owned list: `scripts/kit/owned-files.sh` (a module's reader, run once when it exists) reads its manifest there, as every kit gate
+that calls it does, so an uncommitted manifest change moves the count and the owed set. Exit 0 none owed, 1 some owed, 2 a read failed (a file, a git
+call or the owned-files reader, named on stderr; a crash is never exit 1, which the doctor reads as owed). Under `--json` stdout is one JSON object
+(`id`, `ok`, `detail`, `owed`, `let_through`, `module_owned`, and `next` when red) and the let-through and not-accepted notes go to stderr."""
 from __future__ import annotations
 
 import ast
 import bisect
 import importlib.util
+import json
 import os
 import re
+import subprocess
 import sys
 from collections import Counter
 
@@ -470,10 +481,176 @@ def load_ratchet():
     return module
 
 
-def main(host=None, out=None, err=None) -> int:
+# ---- --owed: the test files of HEAD that still build a world per test ----------------------------------------------------------
+
+
+USAGE = "test-grep: usage: test-grep.py [--owed [--json]]"
+OWED = "test-grep: owed:"
+OWED_MEASURES = ("world-build", "world-repo")  # world-tmp is not owed: the change check holds it from growing
+OWNED_READER = "scripts/kit/owned-files.sh"  # a module renders it (the one reader of the files that module owns); no module, no file
+STACKS = ("go", "python", "ts")  # the order a closing line and `next` name the pages in
+
+
+class Unread(Exception):
+    """A read the owed mode could not make: exit 2 with its message, never the green line and never a crash's exit 1."""
+
+
+def run(argv: list) -> "str | None":
+    """The stdout of `argv` with stdin closed; None when it did not start, exited nonzero or printed what is no text."""
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    except (OSError, ValueError):  # UnicodeDecodeError is a ValueError
+        return None
+    return proc.stdout if proc.returncode == 0 else None
+
+
+DEFAULT_RUN = run
+
+
+def guarded(what: str, call, *args):
+    """`call(*args)`; an exception of the read (an unreadable file, a text that is no UTF-8, too deep to parse) is an Unread naming `what`."""
+    try:
+        return call(*args)
+    except (OSError, ValueError, RecursionError) as exc:
+        raise Unread(f"cannot read {what}: {exc}") from exc
+
+
+def git_text(host, what: str, verb: str, *args: str) -> str:
+    """The stdout of `git <verb> <args>`; None (git failed) is an Unread, never an empty answer."""
+    out = guarded(what, host.git, verb, *args)
+    if out is None:
+        raise Unread(f"cannot read {what}: git {verb} failed")
+    return out
+
+
+def module_owned(host, runner) -> set:
+    """The files the repo's one owned-files reader names; none without the reader (no module renders it); a reader that fails is an Unread."""
+    if not guarded(OWNED_READER, host.exists, OWNED_READER):
+        return set()
+    out = runner(["bash", OWNED_READER])
+    if out is None:
+        raise Unread(f"{OWNED_READER} failed")
+    return {ln for ln in out.splitlines() if ln}
+
+
+def head_files(host, runner) -> "tuple[list, int]":
+    """(the test files of HEAD's commit less the module-owned ones, how many module-owned test files were left out)."""
+    raw = git_text(host, "the files at HEAD", "ls-tree", "-r", "-z", "--name-only", "HEAD")
+    tests = [p for p in raw.split("\0") if p and stack_of(p)]
+    owned = module_owned(host, runner)
+    return [p for p in tests if p not in owned], sum(1 for p in tests if p in owned)
+
+
+def head_text(host, path: str, changed: set) -> str:
+    """The text of `path` at HEAD: the work tree's when the diff leaves it out and it opens, else `git show`."""
+    text = None if path in changed else guarded(path, host.read, path)
+    return text if text is not None else git_text(host, path, "show", f"HEAD:{path}")
+
+
+def site_lines(found: dict) -> list:
+    """The lines of a file's owed sites (world-build and world-repo), in order."""
+    return sorted(no for m in OWED_MEASURES for no, _ in found[m])
+
+
+def owed_rows(host, files: list, changed: set, head: str, trunk: str) -> "tuple[list, list]":
+    """(owed, let through): each owed row is (path, sorted site lines, why, where) of a file with a world-build or world-repo site and no live
+    whole record; each let-through row (path, record id)."""
+    tip = trunk_tip(host, trunk)
+    owed, through = [], []
+    for path in files:
+        found = guarded(path, scan, path, head_text(host, path, changed))
+        if not site_lines(found):
+            continue
+        rid, why, where = guarded(f"the exception record of {path}", point_verdict, host, path, head, tip, trunk)
+        if rid:
+            through.append((path, rid))
+        else:
+            owed.append((path, found, why, where))
+    return owed, through
+
+
+def owed_pages(owed: list) -> str:
+    stacks = {stack_of(row[0]) for row in owed}
+    return ", ".join(PAGES[s] for s in STACKS if s in stacks)
+
+
+def through_line(path: str, rid: str) -> str:
+    return f"{OWED} {path}: let through by {rid}"
+
+
+def refused_line(path: str, why: str, where: str) -> str:
+    return f"{OWED} {path}: exception record at {where} not accepted: {why}"
+
+
+def owed_object(owed: list, through: list, kept: int, owned: int, sha: str) -> dict:
+    """The `--json` object: the doctor reads `detail` as one string and a red object's own `next` (checks.py, FB-1497)."""
+    rows = [{"file": path, "world-build": len(found["world-build"]), "world-repo": len(found["world-repo"]),
+             "sites": [f"{path}:{no}" for no in site_lines(found)], "why": why}
+            for path, found, why, _ in owed]
+    obj = {"id": "worlds.owed", "ok": not owed,
+           "detail": (f"{len(owed)} of {kept} test files at {sha} build a binary or a repo per test: {', '.join(r['file'] for r in rows)}"
+                      if owed else f"none ({kept} test files at {sha})"),
+           "owed": rows, "let_through": [{"file": path, "record": rid} for path, rid in through], "module_owned": owned}
+    if owed:
+        obj["next"] = (f"move each owed test file onto its stack's shared world ({owed_pages(owed)}), or the CTO writes its exception "
+                       f"record: devkit rec ruling new --exception {rows[0]['file']} --ceiling <N>")
+    return obj
+
+
+def owed_text(owed: list, through: list, kept: int, owned: int, sha: str, out) -> None:
+    for path, rid in through:
+        print(through_line(path, rid), file=out)
+    for path, found, why, where in owed:
+        print(f"{OWED} {path}: world-build {len(found['world-build'])}, world-repo {len(found['world-repo'])}", file=out)
+        for no in site_lines(found):
+            print(f"{path}:{no}", file=out)
+        if why:
+            print(refused_line(path, why, where), file=out)
+    if owned:
+        print(f"{OWED} {owned} module-owned test file(s) left out (scripts/kit/owned-files.sh)", file=out)
+    if owed:
+        print(f"{OWED} {len(owed)} of {kept} test files at {sha}; take the shared world ({owed_pages(owed)}, R-317) or the CTO's exception record",
+              file=out)
+    else:
+        print(f"{OWED} none ({kept} test files at {sha})", file=out)
+
+
+def owed_mode(host, out, err, trunk: str, as_json: bool, runner) -> int:
+    try:
+        head = (guarded("HEAD", host.git, "rev-parse", "--verify", "-q", "HEAD^{commit}") or "").strip()
+        if not head:
+            raise Unread("not a git repo (no HEAD commit)")
+        files, owned = head_files(host, runner)
+        changed = {p for p in git_text(host, "the work tree changes", "diff", "--name-only", "-z", "HEAD").split("\0") if p}
+        owed, through = owed_rows(host, files, changed, head, trunk)
+    except Unread as exc:
+        print(f"{OWED} {exc}", file=err)
+        return 2
+    if as_json:  # stdout is one JSON object for the doctor's json.loads: the notes go to stderr
+        for path, rid in through:
+            print(through_line(path, rid), file=err)
+        for path, _, why, where in owed:
+            if why:
+                print(refused_line(path, why, where), file=err)
+        print(json.dumps(owed_object(owed, through, len(files), owned, head[:12])), file=out)
+    else:
+        owed_text(owed, through, len(files), owned, head[:12], out)
+    return 1 if owed else 0
+
+
+def main(host=None, out=None, err=None, argv=(), run=None) -> int:
     out, err = out or sys.stdout, err or sys.stderr
+    if tuple(argv) not in ((), ("--owed",), ("--owed", "--json")):
+        print(USAGE, file=err)
+        return 2
     ratchet = load_ratchet()
     host = host or ratchet.Host()
+    if argv:
+        return owed_mode(host, out, err, ratchet.TRUNK, "--json" in argv, run or DEFAULT_RUN)
+    return judge_change(host, ratchet, out, err)
+
+
+def judge_change(host, ratchet, out, err) -> int:
     sha, note = ratchet.resolve_base(host)
     if sha is None:
         print(f"test-grep: base: none{note}", file=out)
@@ -519,4 +696,4 @@ def main(host=None, out=None, err=None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(argv=sys.argv[1:]))
