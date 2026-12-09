@@ -5,6 +5,7 @@
 | alert | primitive | experimental | send operational alerts without flooding the channel |
 | apperr | primitive | experimental | return typed errors with a stable code, HTTP status and client-safe message |
 | avatar | primitive | experimental | give users a pick-one set of generated profile pictures |
+| channel | primitive | experimental | name the traffic channel of a visit from its referrer host and UTM parameters |
 | clock | primitive | experimental | test time-dependent code without sleeping |
 | comments | primitive | experimental | rules of a one-level comment thread: reply attach, edit window, content caps, honeypot, delete to stub, added mentions |
 | cron | primitive | experimental | schedule recurring jobs in a service process |
