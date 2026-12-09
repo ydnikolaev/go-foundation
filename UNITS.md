@@ -11,6 +11,7 @@
 | cron | primitive | experimental | schedule recurring jobs in a service process |
 | edit-coalescer | primitive | experimental | send the latest data of each remote object at most once per window |
 | gitfixture | primitive | experimental | stop Go tests running git from failing at cleanup, and fail the build on a raw git spawn |
+| jsonld | primitive | experimental | extract JSON-LD blocks and the visible text from a rendered page's HTML |
 | keyset | primitive | experimental | page a long list with an opaque cursor safe against inserts |
 | moderation | primitive | experimental | member reports, hiding, warnings and mutes with an append-only log |
 | own-avatar | primitive | experimental | an HTTP handler that serves only the signed-in user's own profile photo |
