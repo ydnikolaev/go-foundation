@@ -1,0 +1,29 @@
+{
+  "id": "jsonld",
+  "stack": "go",
+  "kind": "primitive",
+  "stability": "experimental",
+  "summary": "extract JSON-LD blocks and the visible text from a rendered page's HTML",
+  "pairs": [],
+  "keywords": [
+    "json-ld",
+    "structured data",
+    "schema.org",
+    "rich results",
+    "seo",
+    "markup validation",
+    "script ld+json",
+    "visible text",
+    "html text extraction",
+    "page audit"
+  ],
+  "use_when": [
+    "check that structured data matches what the page shows",
+    "read the schema.org nodes of a page without an HTML parser"
+  ],
+  "not_for": [
+    "validating a schema.org type's required fields: this unit extracts, the rules are yours",
+    "a full HTML parser or DOM: it works on regular expressions, for well-formed rendered pages",
+    "generating JSON-LD for a page: use encoding/json"
+  ]
+}

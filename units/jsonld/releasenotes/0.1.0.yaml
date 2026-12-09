@@ -1,0 +1,22 @@
+schema: foundation/releasenotes/v1
+version: 0.1.0
+released: 2026-12-09
+headline: First release, JSON-LD blocks and normalised visible text out of a page's HTML, standard library only
+changes:
+  - id: JSONLD-0100-1
+    kind: feat
+    impact: high
+    subject: jsonld.Parse and VisibleText as a shared unit
+    detail: >-
+      Parse returns the page's JSON-LD blocks (with a JSON path and the parse error of each), every JSON object in
+      document order, and the visible text. Helpers read schema.org terms however they are spelled (bare, schema:,
+      https://schema.org/). VisibleText drops comments, script, style, noscript, template and head, and adds the title,
+      img alt and aria-label values. Normalize folds case rune by rune and collapses whitespace; it does not compose
+      accents, so a decomposed accent is not matched against a composed one.
+    affects:
+      - jsonld.Parse
+      - jsonld.VisibleText
+      - jsonld.Normalize
+    action:
+      scope: none
+      why: A first import has nothing to migrate; the unit README's Install and Wire sections are the steps.

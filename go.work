@@ -12,6 +12,7 @@ use (
 	./units/cron
 	./units/edit-coalescer
 	./units/gitfixture
+	./units/jsonld
 	./units/keyset
 	./units/moderation
 	./units/own-avatar

@@ -52,3 +52,5 @@ go/ua	web analytics should count real visitor traffic only, ignoring gptbot and 
 go/ua	keep claudebot and other scrapers out of my web analytics numbers
 go/channel	attribution report of acquisition sources: organic search, newsletters, chatgpt and paid ads
 go/channel	separate social referral from ai assistant referral in web analytics
+go/jsonld	seo audit: does my rich results markup agree with what readers actually see
+go/jsonld	validate schema.org structured data in a crawled site against its on-screen wording
