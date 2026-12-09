@@ -48,3 +48,5 @@ go/repofile	read a file from a relative path safely, refusing path traversal and
 go/repofile	stop manifest entries escaping my project folder via dot-dot directory traversal or pulling huge documents into memory
 go/apperr	return a typed API error with an error code and HTTP status from my Go handler
 go/apperr	the browser must tell apart a missing record from a duplicate and highlight the wrong form input, without ever seeing what the database said
+go/ua	web analytics should count real visitor traffic only, ignoring gptbot and googlebot hits
+go/ua	keep claudebot and other scrapers out of my web analytics numbers

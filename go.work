@@ -22,4 +22,5 @@ use (
 	./units/testdb
 	./units/tiptap
 	./units/tplfields
+	./units/ua
 )

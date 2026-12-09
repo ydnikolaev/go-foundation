@@ -1,0 +1,19 @@
+schema: foundation/releasenotes/v1
+version: 0.1.0
+released: unreleased
+headline: First release, a User-Agent classifier that names search engines, AI crawlers, other bots and people
+changes:
+  - id: UA-0100-1
+    kind: feat
+    impact: high
+    subject: ua.Classify as a shared unit
+    detail: >-
+      Classify(header) returns the kind (Search, LLM, Other or Human) and the list entry that matched, so a caller
+      stores a name and never the header. Matching is case-insensitive. The AI list holds the crawlers and agents a
+      site names in its robots.txt and is checked before the search list, so Applebot-Extended is llm while Applebot
+      is search. A header with the word bot, crawler or spider that no list names is other, named "other".
+    affects:
+      - ua.Classify
+    action:
+      scope: none
+      why: A first import has nothing to migrate; the unit README's Install and Wire sections are the steps.

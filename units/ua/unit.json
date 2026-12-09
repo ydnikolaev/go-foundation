@@ -1,0 +1,30 @@
+{
+  "id": "ua",
+  "stack": "go",
+  "kind": "primitive",
+  "stability": "experimental",
+  "summary": "classify a User-Agent header as search crawler, AI crawler, other bot or human",
+  "pairs": [],
+  "keywords": [
+    "user-agent",
+    "user agent",
+    "bot detection",
+    "crawler",
+    "ai crawler",
+    "gptbot",
+    "claudebot",
+    "googlebot",
+    "robots.txt",
+    "web analytics",
+    "human traffic"
+  ],
+  "use_when": [
+    "count visits by kind of client",
+    "keep bots out of page analytics"
+  ],
+  "not_for": [
+    "blocking or rate limiting bots: the unit only classifies, a header can be spoofed",
+    "parsing browser, OS or device from the header: it names no browser and no device",
+    "verifying a crawler is genuine (reverse DNS, published IP ranges)"
+  ]
+}
