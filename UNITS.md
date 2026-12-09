@@ -21,3 +21,4 @@
 | testdb | primitive | experimental | give each Go database test its own Postgres database, copied from a template built once |
 | tiptap | primitive | experimental | check rich-text editor JSON against an allowlist; render it as an email |
 | tplfields | primitive | experimental | list the data fields a Go template reads as sorted dotted key paths, from its parse tree; refuses what it cannot follow |
+| ua | primitive | experimental | classify a User-Agent header as search crawler, AI crawler, other bot or human |
