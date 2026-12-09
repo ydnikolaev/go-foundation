@@ -95,67 +95,71 @@ func TestTerm(t *testing.T) {
 	}
 }
 
+type visibleCase struct {
+	name     string
+	html     string
+	contains []string
+	absent   []string
+}
+
+// visibleCases are the pages TestVisibleText reads.
+var visibleCases = []visibleCase{
+	{
+		name: "removes script style noscript template head and comments",
+		html: `<html><head><title>Tab title</title><meta name="description" content="Meta only text"></head><body><style>.x{}</style>` +
+			`<script>var secret="in script"</script><noscript>in noscript</noscript>` +
+			`<template><p>in template</p></template><!-- in comment --><p>Shown</p></body></html>`,
+		contains: []string{"shown"},
+		absent:   []string{"meta only text", "in script", "in noscript", "in template", "in comment", ".x{}"},
+	},
+	{
+		name:     "head closes at its own tag, so a style inside it does not end it early",
+		html:     `<html><head><style>x</style>Stray head text</head><body><p>Shown</p></body></html>`,
+		contains: []string{"shown"},
+		absent:   []string{"stray head text"},
+	},
+	{
+		name:     "the document title is visible, entities unescaped and normalised",
+		html:     "<html><head><title>  Visa &amp; Passport\n\t GUIDE </title></head><body><p>Shown</p></body></html>",
+		contains: []string{"shown", "visa & passport guide"},
+	},
+	{
+		name:     "a title inside a script string does not count",
+		html:     `<html><head><script>var t = "<title>Script title</title>";</script></head><body><p>Shown</p></body></html>`,
+		contains: []string{"shown"},
+		absent:   []string{"script title"},
+	},
+	{
+		name:     "a script holding </style> does not leak the rest of its text",
+		html:     `<body><script>var s = "</style> leaked text";</script><p>Shown</p></body>`,
+		contains: []string{"shown"},
+		absent:   []string{"leaked text"},
+	},
+	{
+		name:     "inline tags leave no gap and block tags separate words",
+		html:     `<p><span>Cairo</span>, <span>Egypt</span> and <b>Ca</b>iro</p><ul><li>Nile</li><li>Giza</li></ul>`,
+		contains: []string{"cairo, egypt and cairo", "nile giza"},
+	},
+	{
+		name:     "a bare < in prose is not a tag, header is not head",
+		html:     `<body><header>Site header</header><p>1 < 2 and 3 > 2</p></body>`,
+		contains: []string{"site header", "1 < 2 and 3 > 2"},
+	},
+	{
+		name:     "entities are unescaped and whitespace, the no-break space too, collapsed",
+		html:     "<p>Visa&nbsp;for\n\n   <b>Egypt</b> &amp; Jordan</p>",
+		contains: []string{"visa for egypt & jordan"},
+	},
+	{
+		name:     "img alt and aria-label are appended",
+		html:     `<img src="a.jpg" alt="Stamp photo"><button aria-label='Open menu'>x</button><span alt="not an img">y</span>`,
+		contains: []string{"stamp photo", "open menu"},
+		absent:   []string{"not an img"},
+	},
+}
+
 func TestVisibleText(t *testing.T) {
-	cases := []struct {
-		name     string
-		html     string
-		contains []string
-		absent   []string
-	}{
-		{
-			name: "removes script style noscript template head and comments",
-			html: `<html><head><title>Tab title</title><meta name="description" content="Meta only text"></head><body><style>.x{}</style>` +
-				`<script>var secret="in script"</script><noscript>in noscript</noscript>` +
-				`<template><p>in template</p></template><!-- in comment --><p>Shown</p></body></html>`,
-			contains: []string{"shown"},
-			absent:   []string{"meta only text", "in script", "in noscript", "in template", "in comment", ".x{}"},
-		},
-		{
-			name:     "head closes at its own tag, so a style inside it does not end it early",
-			html:     `<html><head><style>x</style>Stray head text</head><body><p>Shown</p></body></html>`,
-			contains: []string{"shown"},
-			absent:   []string{"stray head text"},
-		},
-		{
-			name:     "the document title is visible, entities unescaped and normalised",
-			html:     "<html><head><title>  Visa &amp; Passport\n\t GUIDE </title></head><body><p>Shown</p></body></html>",
-			contains: []string{"shown", "visa & passport guide"},
-		},
-		{
-			name:     "a title inside a script string does not count",
-			html:     `<html><head><script>var t = "<title>Script title</title>";</script></head><body><p>Shown</p></body></html>`,
-			contains: []string{"shown"},
-			absent:   []string{"script title"},
-		},
-		{
-			name:     "a script holding </style> does not leak the rest of its text",
-			html:     `<body><script>var s = "</style> leaked text";</script><p>Shown</p></body>`,
-			contains: []string{"shown"},
-			absent:   []string{"leaked text"},
-		},
-		{
-			name:     "inline tags leave no gap and block tags separate words",
-			html:     `<p><span>Cairo</span>, <span>Egypt</span> and <b>Ca</b>iro</p><ul><li>Nile</li><li>Giza</li></ul>`,
-			contains: []string{"cairo, egypt and cairo", "nile giza"},
-		},
-		{
-			name:     "a bare < in prose is not a tag, header is not head",
-			html:     `<body><header>Site header</header><p>1 < 2 and 3 > 2</p></body>`,
-			contains: []string{"site header", "1 < 2 and 3 > 2"},
-		},
-		{
-			name:     "entities are unescaped and whitespace, the no-break space too, collapsed",
-			html:     "<p>Visa&nbsp;for\n\n   <b>Egypt</b> &amp; Jordan</p>",
-			contains: []string{"visa for egypt & jordan"},
-		},
-		{
-			name:     "img alt and aria-label are appended",
-			html:     `<img src="a.jpg" alt="Stamp photo"><button aria-label='Open menu'>x</button><span alt="not an img">y</span>`,
-			contains: []string{"stamp photo", "open menu"},
-			absent:   []string{"not an img"},
-		},
-	}
-	for _, tc := range cases {
+	for _, tc := range visibleCases {
 		t.Run(tc.name, func(t *testing.T) {
 			got := VisibleText(tc.html)
 			for _, want := range tc.contains {
