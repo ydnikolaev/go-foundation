@@ -1,6 +1,6 @@
 schema: foundation/releasenotes/v1
 version: 0.1.0
-released: unreleased
+released: 2026-12-09
 headline: First release, a User-Agent classifier that names search engines, AI crawlers, other bots and people
 changes:
   - id: UA-0100-1
