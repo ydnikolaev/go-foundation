@@ -6,6 +6,7 @@ use (
 	./units/alert
 	./units/apperr
 	./units/avatar
+	./units/channel
 	./units/clock
 	./units/comments
 	./units/cron

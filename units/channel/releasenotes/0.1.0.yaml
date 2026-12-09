@@ -1,0 +1,19 @@
+schema: foundation/releasenotes/v1
+version: 0.1.0
+released: 2026-12-09
+headline: First release, a traffic channel classifier over referrer host and UTM parameters, with an AI assistant channel
+changes:
+  - id: CHANNEL-0100-1
+    kind: feat
+    impact: high
+    subject: channel.Classify and channel.Name as a shared unit
+    detail: >-
+      Classify(referrerHost, utmSource, utmMedium, siteHost) returns paid, email, partner, answer, organic_search,
+      social, direct or referral, in that priority. The AI assistants' hosts are their own channel, answer, checked
+      before search. A listed domain matches its subdomains. Name gives the list entry a host matched.
+    affects:
+      - channel.Classify
+      - channel.Name
+    action:
+      scope: none
+      why: A first import has nothing to migrate; the unit README's Install and Wire sections are the steps.

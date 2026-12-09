@@ -1,0 +1,30 @@
+{
+  "id": "channel",
+  "stack": "go",
+  "kind": "primitive",
+  "stability": "experimental",
+  "summary": "name the traffic channel of a visit from its referrer host and UTM parameters",
+  "pairs": [],
+  "keywords": [
+    "traffic source",
+    "referrer",
+    "utm",
+    "utm medium",
+    "utm source",
+    "organic search",
+    "web analytics",
+    "attribution",
+    "acquisition",
+    "ai assistant referral",
+    "social referral"
+  ],
+  "use_when": [
+    "group visits by where they came from: ad, email, search, social, AI assistant",
+    "tell which engine or network a host belongs to"
+  ],
+  "not_for": [
+    "parsing a full URL or a Referer header: pass the host and the UTM values in",
+    "telling bots from people: use the ua unit",
+    "storing or counting visits: it only names the channel"
+  ]
+}

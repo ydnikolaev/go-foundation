@@ -50,3 +50,5 @@ go/apperr	return a typed API error with an error code and HTTP status from my Go
 go/apperr	the browser must tell apart a missing record from a duplicate and highlight the wrong form input, without ever seeing what the database said
 go/ua	web analytics should count real visitor traffic only, ignoring gptbot and googlebot hits
 go/ua	keep claudebot and other scrapers out of my web analytics numbers
+go/channel	attribution report of acquisition sources: organic search, newsletters, chatgpt and paid ads
+go/channel	separate social referral from ai assistant referral in web analytics
