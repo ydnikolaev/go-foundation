@@ -54,3 +54,5 @@ go/channel	attribution report of acquisition sources: organic search, newsletter
 go/channel	separate social referral from ai assistant referral in web analytics
 go/jsonld	seo audit: does my rich results markup agree with what readers actually see
 go/jsonld	validate schema.org structured data in a crawled site against its on-screen wording
+go/tokenbucket	pace outgoing emails so my worker sends no more than 10 messages a second to the relay
+go/tokenbucket	throttle a background mailer: each send should block until it is allowed, with a short burst at the start

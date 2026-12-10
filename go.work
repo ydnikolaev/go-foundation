@@ -23,6 +23,7 @@ use (
 	./units/telegram-fake
 	./units/testdb
 	./units/tiptap
+	./units/tokenbucket
 	./units/tplfields
 	./units/ua
 )

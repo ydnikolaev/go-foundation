@@ -1,0 +1,33 @@
+{
+  "id": "tokenbucket",
+  "stack": "go",
+  "kind": "primitive",
+  "stability": "experimental",
+  "summary": "pace work in one process with a token bucket refilled at a steady rate",
+  "keywords": [
+    "token bucket",
+    "pacer",
+    "throttle",
+    "throttling",
+    "send rate",
+    "outgoing sends",
+    "messages per second",
+    "mailer",
+    "relay",
+    "smtp",
+    "bulk email",
+    "burst",
+    "wait for a slot",
+    "block until allowed",
+    "worker loop"
+  ],
+  "use_when": [
+    "a worker must send at most N messages a second to a relay",
+    "a loop must block until its next call is allowed"
+  ],
+  "not_for": [
+    "limiting incoming HTTP requests per client or IP address: it is one bucket with no key",
+    "a limit shared by several processes or hosts: the state lives in memory"
+  ],
+  "pairs": []
+}
