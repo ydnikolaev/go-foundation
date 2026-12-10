@@ -1,6 +1,6 @@
 schema: foundation/releasenotes/v1
 version: 0.1.0
-released: unreleased
+released: 2026-12-10
 headline: First release, a process-local token bucket that paces work, taken from a consumer
 changes:
   - id: TOKENBUCKET-0100-1
