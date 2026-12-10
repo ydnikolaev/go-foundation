@@ -22,5 +22,6 @@
 | telegram-fake | primitive | experimental | fake Telegram Bot API over HTTP for tests: keeps each call's path and body, answers with one reply you set |
 | testdb | primitive | experimental | give each Go database test its own Postgres database, copied from a template built once |
 | tiptap | primitive | experimental | check rich-text editor JSON against an allowlist; render it as an email |
+| tokenbucket | primitive | experimental | pace work in one process with a token bucket refilled at a steady rate |
 | tplfields | primitive | experimental | list the data fields a Go template reads as sorted dotted key paths, from its parse tree; refuses what it cannot follow |
 | ua | primitive | experimental | classify a User-Agent header as search crawler, AI crawler, other bot or human |
