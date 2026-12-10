@@ -14,6 +14,8 @@ Three measures per test file, each a count of sites, by stack (a Go `_test.go`; 
                   taking `tmp_path` or `tmpdir`, or calling `tempfile.mkdtemp`, `mkstemp`, `TemporaryDirectory`, `NamedTemporaryFile`,
                   `tmp_path_factory.mktemp` or `shutil.copytree` (a per-case copy of a tree; FB-1449); TS and JS: `mkdtemp(` or `mkdtempSync(`
 
+In Go, a function of the same file that `TestMain` calls by its bare name (`os.Exit(run(m))`) counts as `TestMain` too, one level (FB-1528).
+
 It judges the change, not the tree: only a test file the change touches is read (the files changed since the base, `git diff
 --name-status -M <base>` plus the untracked ones), and a measure counted at the head above its count at the base (0 for a new file) is red. The
 base is ratchet.py's `resolve_base`: KIT_RATCHET_BASE, else `git merge-base HEAD <trunk>` (`main`, the only trunk: R-338). A renamed or moved test file is
@@ -73,6 +75,7 @@ TS_ARGV_RE = re.compile(r"""(["'`])(git|copier)\1\s*,\s*(["'`])(init|clone|copy|
 TS_TMP_RE = re.compile(r"\bmkdtemp(?:Sync)?\s*\(")
 GO_FUNC_RE = re.compile(r"^func\b", re.M)
 GO_NAME_RE = re.compile(r"func\s*(?:\([^)]*\)\s*)?(\w+)")
+GO_CALL_RE = re.compile(r"(?<![\w.])(\w+)\s*\(")  # a call by a bare name: `run(m)`, not `m.Run(` or `os.Exit(`
 LEX_RE = re.compile(r"""//|/\*|["'`]""")
 
 
@@ -171,10 +174,18 @@ def go_funcs(bare: str) -> list:
     return out
 
 
+def test_main_spans(bare: str) -> list:
+    """The (start, end) of `TestMain` and of each function of the file its body calls by a bare name (`os.Exit(run(m))`: `run` builds once, as
+    TestMain does; FB-1528). One level: a function the callee calls is not followed."""
+    funcs = go_funcs(bare)
+    called = {c for name, s, e in funcs if name == "TestMain" for c in GO_CALL_RE.findall(bare[s:e])}
+    return [(s, e) for name, s, e in funcs if name == "TestMain" or name in called]
+
+
 def scan_go(text: str) -> dict:
     kept, bare, _ = lex(text, True)
     lines = Lines(text)
-    main = [(s, e) for name, s, e in go_funcs(bare) if name == "TestMain"]
+    main = test_main_spans(bare)
 
     def outside(pos: int) -> bool:
         return not any(s <= pos < e for s, e in main)

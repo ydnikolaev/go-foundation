@@ -31,6 +31,14 @@
 #            `docker image rm <id>`, never a prune; the dry run counts them.
 #            Kept: an image any container references; the gone-checkout step is skipped (one line) when the worktree list
 #            cannot be read.
+#            Aged images: an image carrying dev.<p>.owner=<p> (any stack, any other label) created more than
+#            ${KIT_IMAGE_UNUSED:-168h} ago (the daemon's `until` filter; the value looks like 168h / 90m / 2h30m), that no
+#            container of any status references, and that is not the newest image of a repository it is tagged in (a family is
+#            the repository; its tags are the per-commit or per-ns variants): the newest of a family stays, so the next run does
+#            not rebuild from nothing. Removed by its repository:tag references, never by id (an image with two tags refuses an
+#            id without force) and never a prune; one line per image says what went (the dry run says would). An image the
+#            daemon refuses as having dependent child images is kept with one note, never a failure. Pulled base images and
+#            other owners' images carry no owner label of this project and are never listed.
 #   --deep   also running stack=e2e containers (+ all e2e volumes/networks) and unused stack=dev volumes
 #            (named dev volumes) that are not class=data.
 #   --auto   at most once per 24h (stamp .artifacts/stamps/docker-reclaim); silent skip when docker is down.
@@ -87,9 +95,12 @@ if [ "$stop" -eq 1 ] && [ "$deep" -eq 1 ]; then
   echo "docker-reclaim: --stop keeps the dev data; it does not combine with --deep" >&2; exit 64
 fi
 
-if ! printf '%s' "$bc_unused" | grep -E '^([0-9]+[hms])+$' >/dev/null; then
-  echo "docker-reclaim: KIT_BUILDCACHE_UNUSED must look like 72h / 90m / 2h30m (got '$bc_unused')" >&2; exit 64
-fi
+img_unused="${KIT_IMAGE_UNUSED:-168h}"
+for knob in KIT_BUILDCACHE_UNUSED:"$bc_unused" KIT_IMAGE_UNUSED:"$img_unused"; do
+  if ! printf '%s' "${knob#*:}" | grep -E '^([0-9]+[hms])+$' >/dev/null; then
+    echo "docker-reclaim: ${knob%%:*} must look like 72h / 90m / 2h30m (got '${knob#*:}')" >&2; exit 64
+  fi
+done
 
 if [ "$auto" -eq 1 ] && [ -n "$(find "$stamp" -mmin -1440 2>/dev/null)" ]; then
   echo "docker-reclaim: skipped (ran within 24h)"; exit 0
@@ -171,7 +182,9 @@ containers="$(printf '%s\n%s\n' "$e2e_c" "$stopped_c" | uniq_ids)"
 # FB-1357: two reclaims at once list the same unused objects and one removes them first; a missing object is the goal state of
 # a reclaim, so a daemon line saying it is gone is no failure. gone_last = the gone lines of the last remove (one per id, as
 # `docker rm -f a b c` answers); the caller keeps them out of its removed count. Any other line (or a failed call with no
-# line at all) is still a failure: it is printed and sets rc=1.
+# line at all) is still a failure: it is printed and sets rc=1. An image a newer image is built on, or a container took in
+# the meantime, is kept: one note, no failure, and (like a gone one) not counted as removed by this run. Returns 0 only when
+# every object went.
 gone_last=0
 remove() { # remove <what> <docker args...>; ids come from the labelled lists only
   local what="$1" err line bad=0; shift
@@ -181,10 +194,13 @@ remove() { # remove <what> <docker args...>; ids come from the labelled lists on
     [ -n "$line" ] || continue
     case "$line" in
       *"No such container"*|*"No such image"*|*"unrecognized image ID"*|*"not found"*) gone_last=$((gone_last + 1)) ;;
+      *"dependent child images"*|*"is using its referenced image"*|*"being used by running container"*)
+        echo "docker-reclaim: kept $what (in use)" >&2; gone_last=$((gone_last + 1)) ;;
       *) echo "$line" >&2; bad=1 ;;
     esac
   done <<<"$err"
   if [ "$bad" -eq 1 ] || [ "$gone_last" -eq 0 ]; then echo "docker-reclaim: failed to remove $what" >&2; rc=1; fi
+  return 1
 }
 raced_c=0; raced_i=0
 
@@ -292,9 +308,52 @@ if [ "$dry" -eq 0 ]; then
   for id in $images; do remove "image $id" docker image rm "$id"; raced_i=$((raced_i + gone_last)); done
 fi
 
+# Aged images: this project's own images (owner label, any stack) older than $img_unused that no container uses, except the
+# newest image of each repository, so the next run does not rebuild from nothing. `image ls` lists newest first, so the first
+# row of a repository is its newest image (any age, any use); an image tagged in several repositories stays when it is the
+# newest of any one. Removed by repository:tag (an image with two tags refuses an id without force), never a prune; an image
+# without the owner label is never listed. A failed `until` listing (an old daemon) removes nothing and says so.
+aged=""
+if old_ids="$(docker image ls -q --filter "$owner" --filter "until=$img_unused" 2>/dev/null | uniq_ids)"; then
+  if [ -n "$old_ids" ]; then
+    aged="$(awk '
+      NR == FNR { old[$1] = 1; next }
+      NF < 3 || $2 == "<none>" { next }
+      { if (!($1 in refs)) order[++n] = $1
+        refs[$1] = refs[$1] " " $2 ":" $3; repos[$1] = repos[$1] " " $2
+        if (!($2 in newest)) newest[$2] = $1 }
+      END { for (i = 1; i <= n; i++) {
+              id = order[i]; ok = (id in old); m = split(repos[id], r, " ")
+              for (j = 1; ok && j <= m; j++) if (newest[r[j]] == id) ok = 0
+              if (ok) print id refs[id] } }' \
+      <(printf '%s\n' "$old_ids") - <<<"$(docker image ls --filter "$owner" --format '{{.ID}} {{.Repository}} {{.Tag}}' 2>/dev/null)")"
+  fi
+else
+  echo "docker-reclaim: aged images skipped (docker image ls --filter until failed)"
+fi
+aged_ok=""
+while read -r id refs; do
+  [ -n "$id" ] || continue
+  if grep -xF "$id" >/dev/null <<<"$images"; then continue; fi  # the steps above judged it already
+  if [ -n "$(docker ps -a -q --filter "ancestor=$id")" ]; then img_kept=$((img_kept + 1)); continue; fi
+  aged_ok="$aged_ok$id $refs
+"
+done <<<"$aged"
+aged_ok="$(printf '%s' "$aged_ok" | sed '/^$/d')"
+while read -r id refs; do
+  [ -n "$id" ] || continue
+  read -r -a ref_list <<<"$refs"
+  if [ "$dry" -eq 1 ]; then echo "docker-reclaim: would remove image ${ref_list[*]} (unused, older than $img_unused, a newer one stays)"; continue; fi
+  if remove "image ${ref_list[*]}" docker image rm "${ref_list[@]}"; then
+    echo "docker-reclaim: removed image ${ref_list[*]} (unused, older than $img_unused, a newer one stays)"
+  else
+    raced_i=$((raced_i + 1))
+  fi
+done <<<"$aged_ok"
+
 verb="removed"; [ "$dry" -eq 1 ] && verb="would remove"
 kept_note=""; [ "$img_kept" -gt 0 ] && kept_note=", kept $img_kept images in use"
-echo "docker-reclaim: $verb $(($(count "$containers") - raced_c)) containers, $(count "$volumes") volumes, $(count "$networks") networks, $(($(count "$images") - raced_i)) images, ~${mb} MB freed${kept_note}"
+echo "docker-reclaim: $verb $(($(count "$containers") - raced_c)) containers, $(count "$volumes") volumes, $(count "$networks") networks, $(($(count "$images") + $(count "$aged_ok") - raced_i)) images, ~${mb} MB freed${kept_note}"
 
 # --- bounded global build-cache prune (D-3): the only command here that is not label-scoped ---
 bc_cmd=(env -u BUILDX_BUILDER docker builder prune --all --force --filter "until=$bc_unused")
